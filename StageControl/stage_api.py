@@ -1,0 +1,185 @@
+"""
+Python client for the Wang Lab Universal Control API (Node.js package
+wanglabq/onway-3-axis-long-range), through its stage bridge (bin/stage-bridge.js):
+SRC-101A axes (X/Y) and the Onway MCC-4 controller (Transfer Pearl Z/R).
+
+The bridge is a Node process that owns the serial ports and drives them only
+through Src101aController and UniversalAxis. This module starts it, sends one
+JSON request per line and waits for the matching reply. Calls are thread-safe
+and may overlap; stop() is answered even while a move or Auto Zero is queued.
+"""
+import collections
+import itertools
+import json
+import os
+import shutil
+import subprocess
+import threading
+
+
+class StageError(Exception):
+    """The API refused a request or did not answer."""
+
+
+def find_node(configured: str = "") -> str:
+    """Node.js executable: the configured path, else `node` on PATH."""
+    if configured:
+        if os.path.isfile(configured):
+            return configured
+        raise StageError(f"Node.js not found at {configured} (config.ini [Api] node)")
+    found = shutil.which("node")
+    if not found:
+        raise StageError("Node.js not found. Install it (winget install OpenJS.NodeJS.LTS) "
+                         "or set [Api] node in config.ini")
+    return found
+
+
+class StageApi:
+    def __init__(self, node: str, bridge: str, on_event=None):
+        if not os.path.isfile(bridge):
+            raise StageError(f"Stage API bridge not found: {bridge} (config.ini [Api] api_dir)")
+        self._on_event = on_event
+        self._ids = itertools.count(1)
+        self._pending = {}
+        self._lock = threading.Lock()
+        self._stderr = collections.deque(maxlen=20)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(
+            [node, bridge],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1, creationflags=flags,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(bridge))),
+        )
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    # ---- plumbing ----
+    def _read_stdout(self):
+        for line in self._proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "event" in msg:
+                if self._on_event:
+                    try:
+                        self._on_event(msg)
+                    except Exception:
+                        pass
+                continue
+            with self._lock:
+                slot = self._pending.pop(msg.get("id"), None)
+            if slot:
+                slot["reply"] = msg
+                slot["done"].set()
+        # The bridge exited: fail everything still waiting.
+        with self._lock:
+            pending, self._pending = self._pending, {}
+        for slot in pending.values():
+            slot["reply"] = {"ok": False, "error": self._exit_reason()}
+            slot["done"].set()
+
+    def _read_stderr(self):
+        for line in self._proc.stderr:
+            self._stderr.append(line.rstrip())
+
+    def _exit_reason(self) -> str:
+        tail = " / ".join(list(self._stderr)[-3:])
+        return "Stage API stopped" + (f": {tail}" if tail else "")
+
+    @property
+    def alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def call(self, cmd: str, timeout: float = 5.0, **args):
+        if not self.alive:
+            raise StageError(self._exit_reason())
+        rid = next(self._ids)
+        slot = {"done": threading.Event(), "reply": None}
+        with self._lock:
+            self._pending[rid] = slot
+            try:
+                self._proc.stdin.write(json.dumps({"id": rid, "cmd": cmd, **args}) + "\n")
+                self._proc.stdin.flush()
+            except OSError:
+                self._pending.pop(rid, None)
+                raise StageError(self._exit_reason())
+        if not slot["done"].wait(timeout):
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise StageError(f"No reply to {cmd} from the stage API in {timeout:.0f} s")
+        reply = slot["reply"]
+        if not reply.get("ok"):
+            raise StageError(reply.get("error", "unknown error"))
+        return reply.get("result")
+
+    # ---- API ----
+    def open(self, axes: dict, max_level: int = 48, pps_per_level: float = 1000, mcc4: dict = None):
+        """axes: SRC-101A axes. mcc4: {port, dll, python, pythonArgs, axes: {z: {index, limits}}}."""
+        extra = {"mcc4": mcc4} if mcc4 else {}
+        return self.call("open", timeout=30, axes=axes, maxLevel=max_level, ppsPerLevel=pps_per_level, **extra)
+
+    def positions(self) -> dict:
+        return self.call("positions", timeout=3)
+
+    def status(self, axis: str) -> dict:
+        return self.call("status", timeout=3, axis=axis)
+
+    def move_to(self, axis: str, mm: float):
+        return self.call("moveTo", axis=axis, mm=mm)
+
+    def move_by(self, axis: str, mm: float):
+        return self.call("moveBy", axis=axis, mm=mm)
+
+    def hold(self, axis: str, direction: int, pulses: int):
+        return self.call("hold", axis=axis, direction=direction, pulses=pulses)
+
+    def stop(self, axis: str = None):
+        return self.call("stop", timeout=3, **({"axis": axis} if axis else {}))
+
+    def speed(self, axis: str, level: int):
+        return self.call("speed", axis=axis, level=level)
+
+    def speed_mm(self, axis: str, mm_per_sec: float):
+        """Closest calibrated level -> {level, pps, mmPerSec} (the real speed)."""
+        return self.call("speedMm", axis=axis, mmPerSec=mm_per_sec)
+
+    def speed_range(self, axis: str):
+        """Calibrated speeds -> {min, max, speeds: [{level, mmPerSec}]} in mm/s."""
+        return self.call("speedRange", axis=axis)
+
+    def auto_zero(self, axis: str, minus_end_pulses=None, margin: int = 50_000, level: int = 24,
+                  timeout: float = 900):
+        args = {"axis": axis, "margin": margin, "level": level}
+        if minus_end_pulses is not None:
+            args["minusEndPulses"] = minus_end_pulses
+        return self.call("autoZero", timeout=timeout, **args)
+
+    # ---- MCC-4 axes (Z, R) ----
+    def motion(self, axis: str) -> dict:
+        """Speed and acceleration parameters -> {speed, accel} (units/s, units/s^2)."""
+        return self.call("motion", axis=axis)
+
+    def set_motion(self, axis: str, speed: float = None, accel: float = None) -> dict:
+        return self.call("setMotion", axis=axis, speed=speed, accel=accel)
+
+    def set_zero(self, axis: str, value: float = 0.0):
+        """The current position reads `value` units from now on (no motion)."""
+        return self.call("setZero", axis=axis, value=value)
+
+    def configure(self, axis: str, limits):
+        return self.call("configure", axis=axis, limits=list(limits) if limits else None)
+
+    def reconnect(self, axis: str):
+        return self.call("reconnect", timeout=10, axis=axis)
+
+    def close(self):
+        try:
+            if self.alive:
+                self.call("close", timeout=3)
+        except StageError:
+            pass
+        try:
+            self._proc.wait(3)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()

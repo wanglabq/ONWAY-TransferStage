@@ -1,0 +1,405 @@
+{
+  "note": "Measured 2026-12-21 on the NX7 stages (SGDC10-13). Levels 1-8 do not move. speed is in level-24 counts/s (10 nm each).",
+  "axes": {
+    "x": {
+      "10": {
+        "scale": 1.5527,
+        "speed": 15527,
+        "mmPerSec": 0.155,
+        "measuredNmPerCount": 15.2
+      },
+      "11": {
+        "scale": 1.5494,
+        "speed": 17044,
+        "mmPerSec": 0.17,
+        "measuredNmPerCount": 15.636363636363637
+      },
+      "12": {
+        "scale": 1.5348,
+        "speed": 18417,
+        "mmPerSec": 0.184,
+        "measuredNmPerCount": 14.666666666666666
+      },
+      "13": {
+        "scale": 1.479,
+        "speed": 19228,
+        "mmPerSec": 0.192,
+        "measuredNmPerCount": 14.76923076923077
+      },
+      "14": {
+        "scale": 1.4518,
+        "speed": 20325,
+        "mmPerSec": 0.203,
+        "measuredNmPerCount": 14
+      },
+      "15": {
+        "scale": 1.3916,
+        "speed": 20873,
+        "mmPerSec": 0.209,
+        "measuredNmPerCount": 13.866666666666667
+      },
+      "16": {
+        "scale": 1.3235,
+        "speed": 21175,
+        "mmPerSec": 0.212,
+        "measuredNmPerCount": 13
+      },
+      "17": {
+        "scale": 1.2977,
+        "speed": 22061,
+        "mmPerSec": 0.221,
+        "measuredNmPerCount": 12
+      },
+      "18": {
+        "scale": 1.2637,
+        "speed": 22746,
+        "mmPerSec": 0.227,
+        "measuredNmPerCount": 13.11111111111111
+      },
+      "19": {
+        "scale": 1.2432,
+        "speed": 23622,
+        "mmPerSec": 0.236,
+        "measuredNmPerCount": 12
+      },
+      "24": {
+        "scale": 1,
+        "speed": 24000,
+        "mmPerSec": 0.24,
+        "measuredNmPerCount": 9.666666666666666
+      },
+      "25": {
+        "scale": 0.9964,
+        "speed": 24909,
+        "mmPerSec": 0.249,
+        "measuredNmPerCount": 9.44
+      },
+      "26": {
+        "scale": 0.985,
+        "speed": 25610,
+        "mmPerSec": 0.256,
+        "measuredNmPerCount": 10.153846153846153
+      },
+      "27": {
+        "scale": 0.9798,
+        "speed": 26453,
+        "mmPerSec": 0.265,
+        "measuredNmPerCount": 9.333333333333334
+      },
+      "30": {
+        "scale": 0.8855,
+        "speed": 26566,
+        "mmPerSec": 0.266,
+        "measuredNmPerCount": 8.266666666666667
+      },
+      "31": {
+        "scale": 0.8654,
+        "speed": 26829,
+        "mmPerSec": 0.268,
+        "measuredNmPerCount": 8.774193548387096
+      },
+      "32": {
+        "scale": 0.8605,
+        "speed": 27536,
+        "mmPerSec": 0.275,
+        "measuredNmPerCount": 8.375
+      },
+      "34": {
+        "scale": 0.833,
+        "speed": 28323,
+        "mmPerSec": 0.283,
+        "measuredNmPerCount": 8
+      },
+      "35": {
+        "scale": 0.8516,
+        "speed": 29806,
+        "mmPerSec": 0.298,
+        "measuredNmPerCount": 8.342857142857143
+      },
+      "36": {
+        "scale": 0.87,
+        "speed": 31320,
+        "mmPerSec": 0.313,
+        "measuredNmPerCount": 8.666666666666666
+      },
+      "37": {
+        "scale": 0.8942,
+        "speed": 33085,
+        "mmPerSec": 0.331,
+        "measuredNmPerCount": 8.54054054054054
+      },
+      "38": {
+        "scale": 0.9134,
+        "speed": 34709,
+        "mmPerSec": 0.347,
+        "measuredNmPerCount": 9.052631578947368
+      },
+      "39": {
+        "scale": 0.9461,
+        "speed": 36896,
+        "mmPerSec": 0.369,
+        "measuredNmPerCount": 9.23076923076923
+      },
+      "40": {
+        "scale": 0.9733,
+        "speed": 38933,
+        "mmPerSec": 0.389,
+        "measuredNmPerCount": 9.5
+      },
+      "41": {
+        "scale": 1.0222,
+        "speed": 41911,
+        "mmPerSec": 0.419,
+        "measuredNmPerCount": 9.853658536585366
+      },
+      "42": {
+        "scale": 1.0884,
+        "speed": 45711,
+        "mmPerSec": 0.457,
+        "measuredNmPerCount": 10.666666666666666
+      },
+      "43": {
+        "scale": 1.1893,
+        "speed": 51140,
+        "mmPerSec": 0.511,
+        "measuredNmPerCount": 11.44186046511628
+      },
+      "44": {
+        "scale": 1.3558,
+        "speed": 59654,
+        "mmPerSec": 0.597,
+        "measuredNmPerCount": 12.818181818181818
+      },
+      "45": {
+        "scale": 1.6265,
+        "speed": 73191,
+        "mmPerSec": 0.732,
+        "measuredNmPerCount": 15.555555555555555
+      },
+      "46": {
+        "scale": 1.9522,
+        "speed": 89799,
+        "mmPerSec": 0.898,
+        "measuredNmPerCount": 19.391304347826086
+      },
+      "47": {
+        "scale": 2.3135,
+        "speed": 108733,
+        "mmPerSec": 1.087,
+        "measuredNmPerCount": 22.382978723404257
+      },
+      "48": {
+        "scale": 2.673,
+        "speed": 128305,
+        "mmPerSec": 1.283,
+        "measuredNmPerCount": 26.166666666666668
+      }
+    },
+    "y": {
+      "10": {
+        "scale": 1.5499,
+        "speed": 15499,
+        "mmPerSec": 0.155,
+        "measuredNmPerCount": 15.6
+      },
+      "11": {
+        "scale": 1.5423,
+        "speed": 16965,
+        "mmPerSec": 0.17,
+        "measuredNmPerCount": 15.636363636363637
+      },
+      "12": {
+        "scale": 1.4842,
+        "speed": 17811,
+        "mmPerSec": 0.178,
+        "measuredNmPerCount": 15.333333333333334
+      },
+      "13": {
+        "scale": 1.4679,
+        "speed": 19082,
+        "mmPerSec": 0.191,
+        "measuredNmPerCount": 13.846153846153847
+      },
+      "14": {
+        "scale": 1.4193,
+        "speed": 19870,
+        "mmPerSec": 0.199,
+        "measuredNmPerCount": 15.142857142857142
+      },
+      "15": {
+        "scale": 1.3913,
+        "speed": 20869,
+        "mmPerSec": 0.209,
+        "measuredNmPerCount": 13.866666666666667
+      },
+      "16": {
+        "scale": 1.334,
+        "speed": 21343,
+        "mmPerSec": 0.213,
+        "measuredNmPerCount": 13
+      },
+      "17": {
+        "scale": 1.2795,
+        "speed": 21751,
+        "mmPerSec": 0.218,
+        "measuredNmPerCount": 13.411764705882353
+      },
+      "18": {
+        "scale": 1.2603,
+        "speed": 22686,
+        "mmPerSec": 0.227,
+        "measuredNmPerCount": 12.222222222222221
+      },
+      "19": {
+        "scale": 1.2003,
+        "speed": 22806,
+        "mmPerSec": 0.228,
+        "measuredNmPerCount": 12.421052631578947
+      },
+      "20": {
+        "scale": 1.1551,
+        "speed": 23102,
+        "mmPerSec": 0.231,
+        "measuredNmPerCount": 11.6
+      },
+      "24": {
+        "scale": 1,
+        "speed": 24000,
+        "mmPerSec": 0.24,
+        "measuredNmPerCount": 10
+      },
+      "27": {
+        "scale": 0.9025,
+        "speed": 24368,
+        "mmPerSec": 0.244,
+        "measuredNmPerCount": 8.88888888888889
+      },
+      "28": {
+        "scale": 0.908,
+        "speed": 25423,
+        "mmPerSec": 0.254,
+        "measuredNmPerCount": 9.285714285714286
+      },
+      "29": {
+        "scale": 0.9139,
+        "speed": 26502,
+        "mmPerSec": 0.265,
+        "measuredNmPerCount": 9.241379310344827
+      },
+      "30": {
+        "scale": 0.9012,
+        "speed": 27036,
+        "mmPerSec": 0.27,
+        "measuredNmPerCount": 9.066666666666666
+      },
+      "31": {
+        "scale": 0.8849,
+        "speed": 27432,
+        "mmPerSec": 0.274,
+        "measuredNmPerCount": 8.903225806451612
+      },
+      "32": {
+        "scale": 0.8697,
+        "speed": 27829,
+        "mmPerSec": 0.278,
+        "measuredNmPerCount": 8.75
+      },
+      "33": {
+        "scale": 0.8475,
+        "speed": 27969,
+        "mmPerSec": 0.28,
+        "measuredNmPerCount": 8.606060606060606
+      },
+      "34": {
+        "scale": 0.8378,
+        "speed": 28487,
+        "mmPerSec": 0.285,
+        "measuredNmPerCount": 8.235294117647058
+      },
+      "35": {
+        "scale": 0.8251,
+        "speed": 28880,
+        "mmPerSec": 0.289,
+        "measuredNmPerCount": 8.457142857142857
+      },
+      "36": {
+        "scale": 0.8281,
+        "speed": 29811,
+        "mmPerSec": 0.298,
+        "measuredNmPerCount": 8.222222222222221
+      },
+      "37": {
+        "scale": 0.8408,
+        "speed": 31111,
+        "mmPerSec": 0.311,
+        "measuredNmPerCount": 8.324324324324325
+      },
+      "38": {
+        "scale": 0.881,
+        "speed": 33479,
+        "mmPerSec": 0.335,
+        "measuredNmPerCount": 8.842105263157896
+      },
+      "39": {
+        "scale": 0.9266,
+        "speed": 36137,
+        "mmPerSec": 0.361,
+        "measuredNmPerCount": 9.435897435897436
+      },
+      "40": {
+        "scale": 0.9601,
+        "speed": 38403,
+        "mmPerSec": 0.384,
+        "measuredNmPerCount": 9.7
+      },
+      "41": {
+        "scale": 0.9945,
+        "speed": 40776,
+        "mmPerSec": 0.408,
+        "measuredNmPerCount": 9.853658536585366
+      },
+      "42": {
+        "scale": 1.0491,
+        "speed": 44064,
+        "mmPerSec": 0.441,
+        "measuredNmPerCount": 10.476190476190476
+      },
+      "43": {
+        "scale": 1.1503,
+        "speed": 49464,
+        "mmPerSec": 0.495,
+        "measuredNmPerCount": 11.348837209302326
+      },
+      "44": {
+        "scale": 1.3303,
+        "speed": 58535,
+        "mmPerSec": 0.585,
+        "measuredNmPerCount": 12.909090909090908
+      },
+      "45": {
+        "scale": 1.5909,
+        "speed": 71592,
+        "mmPerSec": 0.716,
+        "measuredNmPerCount": 15.911111111111111
+      },
+      "46": {
+        "scale": 1.9075,
+        "speed": 87745,
+        "mmPerSec": 0.877,
+        "measuredNmPerCount": 19.217391304347824
+      },
+      "47": {
+        "scale": 2.2471,
+        "speed": 105616,
+        "mmPerSec": 1.056,
+        "measuredNmPerCount": 22.46808510638298
+      },
+      "48": {
+        "scale": 2.5998,
+        "speed": 124790,
+        "mmPerSec": 1.248,
+        "measuredNmPerCount": 26.166666666666668
+      }
+    }
+  }
+}

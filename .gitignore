@@ -1,0 +1,7 @@
+# Machine-specific settings and local environments
+StageControl/config.ini
+StageControl/logs/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

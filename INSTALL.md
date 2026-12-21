@@ -1,0 +1,99 @@
+# Installing the Transfer Pearl stage controller on a new PC
+
+`StageControl/PearlStage.py` drives every motorized axis of Pearl from one window:
+
+| Axis | Hardware | Connection |
+|---|---|---|
+| X, Y | Two SIGMA-KOKI SRC-101A controllers, SGDC10-13 actuators | One USB cable each (FTDI), e.g. COM10 and COM11 |
+| Z (stamp height), R (rotation) | Onway GSJ400 / MCC-4 controller | USB-RS232 cable, e.g. COM5 |
+
+All motion goes through the Wang Lab Universal Control API (`wanglabq/onway-3-axis-long-range`, branch `feature/transfer-pearl`). The GUI starts the API's bridge, a Node.js process. The bridge drives X/Y over serial and Z/R through the vendor's `MCC4DLL.dll`, which runs in 32-bit Python.
+
+```
+PearlStage.py (64-bit Python) ──JSON lines──> node bin/stage-bridge.js ──serial──> SRC-101A X, Y
+                                                        └──> py -3.13-32 bin/mcc4-helper.py ──MCC4DLL──> MCC-4 Z, R
+```
+
+It replaces `MotionControl/MotionController.bat` for Z/R. **Do not run both at once**: they share COM5 and port 5000.
+
+## 1. Install the software (once per PC)
+
+Run these in PowerShell. `winget` is built into Windows 10/11.
+
+1. **Git**: `winget install Git.Git`
+2. **Node.js 24 LTS**: `winget install OpenJS.NodeJS.LTS`, then check with `node --version`. It must be v22 or v24. **Node 26 does not work**: serial replies never arrive on Windows. If `node --version` shows 26, install 24 from <https://nodejs.org/en/download> and put its path in `config.ini` (`[Api] node`).
+3. **Python 3.12 or newer, 64-bit**, for the GUI: `winget install Python.Python.3.12`
+4. **Python 3.13, 32-bit, with pythonnet**, for MCC4DLL (Pearl's existing PC already has this, as the old `MotionController.bat` uses it):
+   - Download "Windows installer (32-bit)" for Python 3.13 from <https://www.python.org/downloads/windows/> and install it (tick "py launcher").
+   - `py -3.13-32 -m pip install pythonnet`
+   - Check: `py -3.13-32 -c "import clr; print('ok')"`
+5. **USB serial driver** (FTDI VCP). Windows Update normally installs it when the cables are plugged in. Otherwise get the VCP driver from <https://ftdichip.com/drivers/vcp-drivers/>. Each controller should then appear in Device Manager under *Ports (COM & LPT)* as "USB Serial Port (COMn)".
+
+## 2. Get the code
+
+Clone both repositories **into the same folder** (the GUI looks for the API next to this repository):
+
+```powershell
+cd $HOME\Documents\GitHub
+git clone -b Transfer_Pearl_20261221 https://github.com/wanglabq/ONWAY-TransferStage.git
+git clone -b feature/transfer-pearl https://github.com/wanglabq/onway-3-axis-long-range.git
+cd onway-3-axis-long-range
+npm install --no-save serialport@13
+cd ..\ONWAY-TransferStage\StageControl
+py -3.12 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+`onway-3-axis-long-range` is private: sign in to GitHub with an account in the wanglabq organization when git asks.
+
+## 3. Configure
+
+Start the program once (step 4), or copy `StageControl/config.example.ini` to `StageControl/config.ini`. Then edit `config.ini`. It is specific to this PC and is not committed.
+
+- `[Hardware] port_x`, `port_y`: the SRC-101A COM ports (Device Manager). To find which is which, move one controller's stage with its front-panel jog, or swap the ports if X and Y come out reversed.
+- `[ZR] port`: the MCC-4 COM port (the old `MotionControl/MotionConfig.ini` has it as `com_port`).
+- `[Api] node`: the full path to `node.exe` if `node` on PATH is not v22/v24. `api_dir`: only if the API is not cloned next to this repository.
+- `[Status] log_root`: where the monthly CSV log goes.
+- MQTT (Home Assistant) uses the `[MQTT]` and `[Device]` sections of `MotionControl/MotionConfig.ini`, unless `config.ini` has its own `[MQTT]`. Keep broker credentials out of new files.
+- Anything set to `SIM` (e.g. `port_x = SIM`, `[ZR] port = SIM`) uses the API's simulated controller, so the program can be tried with no hardware.
+
+## 4. Run
+
+Double-click `StageControl/PearlStage.bat`, or run `.venv\Scripts\python PearlStage.py` from `StageControl`.
+
+First time on a stage:
+
+1. **Auto Zero (X/Y).** Clear the XY stage first. Each axis drives to its origin end, then to its + end, then back to the middle and sets 0 there, about 2 minutes per axis. Afterwards moves stay 0.3 mm inside the measured ends (`limit_margin_mm`). The limits are saved in `config.ini`. Run Auto Zero again after anything drives a stage into an end (for example the controller's own jog keys), because hitting an end shifts the coordinate by 25–170 µm.
+2. **Z/R.** The MCC-4 keeps no position across power cycles: Z and R read 0 at power-on. As with the old program, switch the controller on with Z at its lowest position, because Z is limited to 0–17 mm (`[ZR] z_limits`).
+3. Check the readouts and a small step on each axis before a transfer.
+
+Controls:
+- **X/Y:** click the arrows to step by the Step box, or hold them (with "Jog" ticked) to move until release. Double-click the plot to go there. The speed slider covers the calibrated range (0.155–1.25 mm/s). The big red button stops every axis, Z and R included.
+- **Z/R:** Abs + Go, Rel + `+`/`−` (click = step, hold = move), Speed/Accel (Enter or Set, then confirm), Home (go to 0), Stop, Defaults (the `[ZR]` speeds).
+- **Keyboard Z (global, works while the microscope software has focus):** the same keys as the old program. Click `?` in the window for the list (Ctrl+Up/Down, Ctrl+. / Ctrl+, , Alt+NumLock combinations).
+- **Status API:** `http://<pc>:5000/api/status` returns `x/y/z/r_position` and `z/r_velocity`, `z/r_acceleration`. The same values go to MQTT.
+
+## 5. Check the installation without hardware (optional)
+
+```powershell
+cd $HOME\Documents\GitHub\onway-3-axis-long-range
+$env:PYTHON = "py"; npm test
+```
+
+All tests should pass. They use simulated controllers and a stand-in for MCC4DLL.
+
+## Troubleshooting
+
+| Message | Cause / fix |
+|---|---|
+| `Node 26... breaks serial reads` | Install Node 24 and set `[Api] node` to it. |
+| `Could not open Z/R: MCC-4 helper could not start with "py -3.13-32"` | 32-bit Python 3.13 or pythonnet missing (step 1.4), or set `[ZR] python` / `python_args` to the Python you have. |
+| `MCC-4 did not answer on COM5` | Wrong port, controller off, or the old MotionControl program still running. |
+| `Could not open X: ...` / no reply | Wrong COM port or the controller is off. Power-cycle the SRC-101A and replug its USB cable. A flashing STOP LED needs a power cycle. |
+| `no travel limits yet - run Auto Zero first` | New PC or limits cleared: run Auto Zero. |
+| `target is outside the travel limits` | The move would pass the limits; it was not sent. |
+| Status API not started | Port 5000 is in use (old program running?) or set `[Status] api_port`. |
+
+## Speed calibration
+
+`StageControl/speed_calibration.json` holds, for each X/Y speed level, the distance per controller count and the real speed. It was measured on 2026-12-21 on two SGDC10-13 actuators driven by these SRC-101A controllers (the NX7 set). If Pearl's X/Y actuators are different units, the readout can be off by a few percent. Delete the file to run every X/Y move at speed level 24 (10 nm/count) until they are re-measured.
