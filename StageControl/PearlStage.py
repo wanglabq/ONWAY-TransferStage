@@ -541,6 +541,7 @@ class PearlStageGUI(ctk.CTk):
         ax.set_xlabel(f"X ({name})")
         ax.set_ylabel(f"Y ({name})")
         (self.point,) = ax.plot([0], [0], marker="o", markersize=10, linestyle="")
+        self._drawn_point = None
         self.fig.tight_layout()
         self.canvas.draw_idle()
 
@@ -1294,6 +1295,11 @@ class PearlStageGUI(ctk.CTk):
             self._mqtt_t = now
             self.mqtt.publish(state)
 
+    @staticmethod
+    def _set_var(var, text):
+        if var.get() != text:
+            var.set(text)
+
     def update_positions(self):
         try:
             x_mm = self._pos_pulse["X"] * self.PULSE_MM if self.conn["X"] else 0.0
@@ -1304,16 +1310,21 @@ class PearlStageGUI(ctk.CTk):
                 self._setup_axes()
             u, (_, fmt) = self._u(), UNITS[self.unit.get()]
             name = self.unit.get()
+            # Only touch widgets whose text changed: redrawing every 100 ms
+            # while idle cost about half a CPU core.
             for ax, v in (("X", x_mm), ("Y", y_plot)):
-                self.pos_var[ax].set(f"{fmt.format(v * u + 0.0)} {name}" if self.conn[ax] else
-                                     ("not connected" if self.active[ax] else "N/A"))
+                self._set_var(self.pos_var[ax], f"{fmt.format(v * u + 0.0)} {name}" if self.conn[ax] else
+                              ("not connected" if self.active[ax] else "N/A"))
             for ax in ZR_AXES:
-                self.pos_var[ax].set(f"{self._zr_pos(ax):+.4f} {ZR_UNIT[ax]}" if self.conn[ax] else
-                                     ("not connected" if self.active[ax] else "off"))
+                self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f} {ZR_UNIT[ax]}" if self.conn[ax] else
+                              ("not connected" if self.active[ax] else "off"))
                 self._fill_motion(ax)
             px, py = self._clamp_plot(x_mm, y_plot)
-            self.point.set_data([px * u], [py * u])
-            self.canvas.draw_idle()
+            drawn = (px * u, py * u)
+            if drawn != getattr(self, "_drawn_point", None):
+                self._drawn_point = drawn
+                self.point.set_data([drawn[0]], [drawn[1]])
+                self.canvas.draw_idle()
             if self.status_var.get() != self._status_msg:
                 self.status_var.set(self._status_msg)
             self._publish_state(x_mm, y_motor)
