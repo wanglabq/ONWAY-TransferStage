@@ -225,9 +225,18 @@ class MqttPublisher:
               ("r", "position", "\u00b0"), ("z", "velocity", "mm/s"), ("z", "acceleration", "mm/s\u00b2"),
               ("r", "velocity", "\u00b0/s"), ("r", "acceleration", "\u00b0/s\u00b2"))
 
+    # The broker allows one connection per client id: a second program with the
+    # same id (e.g. the old MotionControl still running) knocks this one off and
+    # both reconnect every second or two. That many connects in this window
+    # means a clash, and this program steps back.
+    CLASH_CONNECTS, CLASH_WINDOW_S = 4, 30.0
+
     def __init__(self, s: dict, log):
         self.s, self.log = s, log
         self.availability = f"{s['topic']}/availability"
+        self.connected = None          # None = never connected yet
+        self._connects = []
+        self._gave_up = False
         if hasattr(mqtt, "CallbackAPIVersion"):
             self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=s["client_id"])
         else:
@@ -236,12 +245,50 @@ class MqttPublisher:
             self.client.username_pw_set(s["username"], s["password"])
         self.client.will_set(self.availability, payload="offline", qos=s["qos"], retain=True)
         self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
         self.client.connect_async(s["host"], s["port"])
         self.client.loop_start()
 
+    def _on_disconnect(self, client, userdata, *args):
+        # Log a change of state only: one line per drop, none per retry, and
+        # repeated drops within CLASH_WINDOW_S count as one.
+        now = time.monotonic()
+        if self.connected and not self._gave_up:
+            self._quiet = now - getattr(self, "_last_drop", -1e9) < self.CLASH_WINDOW_S
+            if not self._quiet:
+                self.log("[MQTT] disconnected; reconnecting in the background")
+            self._last_drop = now
+        self.connected = False
+
+    def _clash(self) -> bool:
+        now = time.monotonic()
+        self._connects = [t for t in self._connects if now - t < self.CLASH_WINDOW_S] + [now]
+        return len(self._connects) >= self.CLASH_CONNECTS
+
+    def _give_up(self, client):
+        self._gave_up = True
+        self.log(f"[MQTT] stopped: another program is connected with client id "
+                 f"'{self.s['client_id']}' (the old MotionControl?) and the broker keeps "
+                 f"switching between the two. Close the other program and restart this one, "
+                 f"or set [MQTT] enabled = false in config.ini on a PC that is not Pearl's.")
+        # A clean DISCONNECT: the broker drops the will, so the other program's
+        # "online" stays, and the background loop ends instead of reconnecting.
+        client.disconnect()
+
     def _on_connect(self, client, userdata, flags, rc, *_):
+        if self._gave_up:
+            client.disconnect()
+            return
+        rc = getattr(rc, "value", rc)
         if rc == 0:
-            self.log("[MQTT] connected")
+            if self.connected is not None and self._clash():
+                self._give_up(client)
+                return
+            if self.connected is None:
+                self.log(f"[MQTT] connected to {self.s['host']}")
+            elif not self.connected and not getattr(self, "_quiet", False):
+                self.log("[MQTT] reconnected")
+            self.connected = True
             client.publish(self.availability, "online", qos=self.s["qos"], retain=True)
             for axis, key, unit in self.FIELDS:
                 uid = f"{self.s['device']['identifiers'][0]}_{axis}_{key}"
@@ -255,15 +302,22 @@ class MqttPublisher:
                 client.publish(f"{self.s['discovery_prefix']}/sensor/{uid}/config",
                                json.dumps(payload, ensure_ascii=False), qos=self.s["qos"], retain=True)
         else:
-            self.log(f"[MQTT] connect failed ({rc})")
+            if self.connected is not False or getattr(self, "_last_rc", None) != rc:
+                self.log(f"[MQTT] connect refused ({rc}); retrying in the background")
+            self._last_rc = rc
+            self.connected = False
 
     def publish(self, state: dict):
+        if self._gave_up:
+            return
         text = json.dumps(state, ensure_ascii=False)
         self.client.publish(self.s["topic"], text, qos=self.s["qos"], retain=self.s["retain"])
         if self.s["history_topic"]:
             self.client.publish(self.s["history_topic"], text, qos=self.s["qos"], retain=False)
 
     def stop(self):
+        if self._gave_up:   # the topics belong to the other program now
+            return
         try:
             self.client.publish(self.availability, "offline", qos=self.s["qos"], retain=True)
             self.client.loop_stop()

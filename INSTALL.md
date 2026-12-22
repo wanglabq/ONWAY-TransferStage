@@ -55,6 +55,7 @@ Start the program once (step 4), or copy `StageControl/config.example.ini` to `S
 - `[Api] node`: the full path to `node.exe` if `node` on PATH is not v22/v24. `api_dir`: only if the API is not cloned next to this repository.
 - `[Status] log_root`: where the monthly CSV log goes.
 - MQTT (Home Assistant) uses the `[MQTT]` and `[Device]` sections of `MotionControl/MotionConfig.ini`, unless `config.ini` has its own `[MQTT]`. Keep broker credentials out of new files.
+- **On any PC that is not Pearl's, add `[MQTT]` with `enabled = false` to `config.ini`.** Otherwise it publishes its readings to Pearl's Home Assistant topics with Pearl's client id.
 - Anything set to `SIM` (e.g. `port_x = SIM`, `[ZR] port = SIM`) uses the API's simulated controller, so the program can be tried with no hardware.
 
 ## 4. Run
@@ -92,6 +93,7 @@ All tests should pass. They use simulated controllers and a stand-in for MCC4DLL
 | `Could not open X: ...` / no reply | Wrong COM port or the controller is off. Power-cycle the SRC-101A and replug its USB cable. A flashing STOP LED needs a power cycle. |
 | `no travel limits yet - run Auto Zero first` | New PC or limits cleared: run Auto Zero. |
 | `target is outside the travel limits` | The move would pass the limits; it was not sent. |
+| `[MQTT] stopped: another program is connected with client id ...` | Another program (usually the old MotionControl) uses the same MQTT client id; the broker allows one. Close it and restart this program. On a non-Pearl PC set `[MQTT] enabled = false`. |
 | Status API not started | Port 5000 is in use (old program running?) or set `[Status] api_port`. |
 
 ## Speed calibration
