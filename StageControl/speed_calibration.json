@@ -1,5 +1,5 @@
 {
-  "note": "Measured 2026-12-21 on the NX7 stages (SGDC10-13). Levels 1-8 do not move. speed is in level-24 counts/s (10 nm each).",
+  "note": "Measured 2026-12-21 on Pearl's X/Y stage (SGDC10-13). Levels 1-8 do not move. speed is in level-24 counts/s (10 nm each).",
   "axes": {
     "x": {
       "10": {

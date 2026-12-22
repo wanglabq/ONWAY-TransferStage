@@ -98,4 +98,4 @@ All tests should pass. They use simulated controllers and a stand-in for MCC4DLL
 
 ## Speed calibration
 
-`StageControl/speed_calibration.json` holds, for each X/Y speed level, the distance per controller count and the real speed. It was measured on 2026-12-21 on two SGDC10-13 actuators driven by these SRC-101A controllers (the NX7 set). If Pearl's X/Y actuators are different units, the readout can be off by a few percent. Delete the file to run every X/Y move at speed level 24 (10 nm/count) until they are re-measured.
+`StageControl/speed_calibration.json` holds, for each X/Y speed level, the distance per controller count and the real speed. It was measured on 2026-12-21 on Pearl's own X/Y stage (its two SGDC10-13 actuators and SRC-101A controllers, tested on a bench PC before mounting). If an actuator or controller is replaced, re-measure it; until then, deleting the file runs every X/Y move at speed level 24 (10 nm/count).

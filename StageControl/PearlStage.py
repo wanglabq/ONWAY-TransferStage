@@ -54,7 +54,7 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 HOLD_PULSES = 10**9          # the API clips a hold to the limit
 TAP_MS = 400                 # shorter press = one step, longer = hold
 DEFAULT_PLOT_RANGE_MM = 8.75  # before Auto Zero: half the SGDC10-13's 17.5 mm travel
-# 10 nm per count at speed level 24 (SGDC10-13, 0.5 mm lead; measured on the NX7).
+# 10 nm per count at speed level 24 (SGDC10-13, 0.5 mm lead; measured on Pearl's X/Y stage).
 DEFAULT_PULSE_MM = 0.00001
 UNITS = {"mm": (1.0, "{:+.4f}"), "\u00b5m": (1000.0, "{:+.2f}")}
 POLL_INTERVAL_S = 0.1
