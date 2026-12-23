@@ -78,11 +78,12 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
 - **Z and R:** Position + Enter, Up / Down or `-` / `+` (click = step, hold = move), Speed and Acc (Enter, then confirm), Stop, Go to 0, Defaults (the `[ZR]` speeds).
 - **Keyboard Z (global, works while the microscope software has focus):** the same keys as the old program. Click `?` in the window for the list (Ctrl+Up/Down, Ctrl+. / Ctrl+, , Alt+NumLock combinations).
 - **Status API:** `http://<pc>:5000/api/status` returns `x/y/z/r_position` and `z/r_velocity`, `z/r_acceleration`. The same values go to MQTT.
-- **Remote steps of X and Y** (this PC only, for the flake search): `GET /api/v1/status` and
-  `POST /api/v1/command/axis/rel` with `{"axis": "X", "delta": 0.5}` (mm, as shown), `axis/abs` with `position`,
-  `stop_all`; same paths as the Transfer Star API. Every POST needs the header `X-Universal-Control: 1`.
-  Steps work only while **Remote X/Y** is on in the window, inside the travel limits, at most 3 mm, one at a time,
-  and only with a confirmed position. Z and R cannot be moved this way. Lock and every Stop button switch it off.
+- **Remote steps** (this PC only, for flake search, alignment and pickup): `GET /api/v1/status` and
+  `POST /api/v1/command/axis/rel` with `{"axis": "X", "delta": 0.5}` (mm as shown, R in degrees), `axis/abs` with
+  `position`, `stop_all`; same paths as the Transfer Star API. Every POST needs the header `X-Universal-Control: 1`.
+  X and Y move only while **Remote X/Y** is on in the window, Z and R only while **Remote Z/R** is on. One axis at a
+  time, inside the travel limits. One step is at most 3 mm (X, Y), 2 degrees (R), 0.05 mm up or 0.01 mm down (Z).
+  X and Y also need a confirmed position. Lock and every Stop button switch both off.
 
 ## 5. Check the installation without hardware (optional)
 
