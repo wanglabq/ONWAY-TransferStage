@@ -2,6 +2,7 @@
 StageControl/config.ini
 StageControl/xy_position.json*
 StageControl/logs/
+Recorder/recorder.ini
 .venv/
 __pycache__/
 *.pyc
