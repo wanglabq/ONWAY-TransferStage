@@ -20,6 +20,10 @@ Assistant, and the monthly CSV log.
 /api/inputs (this PC only) lists what the user did in the window, for
 Recorder/PearlRecorder.py.
 
+/api/v1/command (this PC only) lets another program step X and Y, in the format
+of the Transfer Star API. It works only while "Remote X/Y" is on; that is off at
+every start, and Lock and every Stop button switch it off again.
+
 The window follows the Transfer Star control panel (ui_theme.py).
 
 See INSTALL.md in the repository root.
@@ -83,6 +87,9 @@ XY_RESUME_TOLERANCE = 10_000
 # covers the end-stop overcount Auto Zero leaves (25-170 um) and the ~1-2 %
 # open-loop error of long moves. Touching an end shifts the coordinate.
 DEFAULT_LIMIT_MARGIN_MM = 0.3
+REMOTE_AXES = ("X", "Y")      # not Z (the stamp) and not R
+REMOTE_MAX_STEP_MM = 3.0      # one step of another program
+REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
 
 # ---------------------------------------------------------------------------
 # Z / R (MCC-4)
@@ -403,6 +410,7 @@ class PearlStageGUI(tk.Tk):
         self._xy_at_end = {"X": False, "Y": False}
         self._xy_zeroing = set()
         self._xy_restored = set()                   # first read since the start done
+        self._remote_asked = queue.Queue()          # steps from other programs, run by the window's own thread
         self.api_state = {}
         self.mqtt, self._mqtt_t = None, 0.0
         self._key_jog, self._jog_restore = False, {}
@@ -427,6 +435,8 @@ class PearlStageGUI(tk.Tk):
         self.entries = {}                      # (axis, "pos" | "rel" | "speed" | "accel") -> Entry
         self.jog_enabled = tk.BooleanVar(value=True)
         self.locked = tk.BooleanVar(value=False)
+        self.remote = tk.BooleanVar(value=False)    # another program may step X and Y; off at every start
+        self._remote_on = False                     # the same, for the API's threads
         self.kb_enabled = tk.BooleanVar(value=self.cfg["keyboard"] and keyboard is not None)
         # The switches; code reads cfg["mirror"], which other threads may use too.
         self.mirror_var = {ax: tk.BooleanVar(value=on) for ax, on in self.cfg["mirror"].items()}
@@ -720,6 +730,7 @@ class PearlStageGUI(tk.Tk):
     def _apply_lock_state(self):
         locked = self._is_locked()
         if locked:
+            self._remote_off()
             self.stop_all()
         ui.paint_lock(self.lock_btn, locked)
         for w in self._lock_controls:
@@ -873,6 +884,8 @@ class PearlStageGUI(tk.Tk):
             "mm / \u00b5m: unit of the X and Y positions and steps.\n\n"
             "Hold to jog: on = holding an arrow, +, \u2212, Up or Down keeps moving until release; "
             "off = every press is one step.\n\n"
+            "Remote X/Y: on = another program on this PC (flake search) may step X and Y, inside the travel limits. "
+            "It never moves Z or R. Lock and every Stop button switch it off.\n\n"
             "Position Unlock / Lock: Lock stops every axis and blocks all moves.\n\n"
             "Stop All: stops X, Y, Z and R, and cancels Auto Zero. It always works, locked or not.")), 2).pack(
             side="left", padx=(0, 8))
@@ -890,6 +903,7 @@ class PearlStageGUI(tk.Tk):
         paint_units()
         self._control(ui.toggle(row, "Hold to jog", self.jog_enabled, lambda: self._note(
             "", "setting", f"Hold to jog {'on' if self.jog_enabled.get() else 'off'}"), 12)).pack(side="left", padx=(10, 14))
+        self._control(ui.toggle(row, "Remote X/Y", self.remote, self._on_remote, 11), "X", "Y").pack(side="left", padx=(0, 14))
         ui.label(row, "Position").pack(side="left", padx=(0, 6))
         self.lock_btn = ui.button(row, "Unlock", self._toggle_lock, 7)
         self.lock_btn.pack(side="left")
@@ -1285,9 +1299,101 @@ class PearlStageGUI(tk.Tk):
         self._stop_xy()
 
     def _stop_xy_button(self):
+        self._remote_off()
         self._note("X/Y", "stop", "Stop X/Y (button)")
         self._stop_xy()
         self.log("[STOP] X/Y")
+
+    # ---- steps asked for by another program (/api/v1/command) ----
+    def _on_remote(self):
+        self._remote_on = bool(self.remote.get())
+        self._note("X/Y", "setting", f"Remote X/Y {'on' if self._remote_on else 'off'}")
+        self.log(f"[REMOTE] {'on: another program may step X and Y' if self._remote_on else 'off'}")
+
+    def _remote_off(self):
+        if self._remote_on:
+            self.remote.set(False)
+            self._on_remote()
+
+    def _remote_status(self) -> dict:
+        """Readout and limits as shown in this window, in mm (R in degrees)."""
+        data, limits = {}, {}
+        for ax in ("X", "Y", "Z", "R"):
+            data[f"{ax}_position"], data[f"{ax}_busy"] = self._shown(ax), bool(self._busy[ax])
+        for ax in REMOTE_AXES:
+            pulses = self.cfg.get(f"limits_{ax.lower()}")
+            limits[ax] = sorted(round(self._sign(ax) * p * self.pulse_mm[ax], 4) for p in pulses) if pulses else None
+        return dict(ok=self._contact, device_id="onway_transfer_stage_pearl", timestamp=time.time(), run=self._run,
+                    remote_control_enabled=self._remote_on, remote_axes=list(REMOTE_AXES), max_step=REMOTE_MAX_STEP_MM,
+                    data=data, limits=limits, unknown=[ax for ax in REMOTE_AXES if self.conn[ax] and not self._xy_known[ax]])
+
+    def _remote_command(self, command: str, body: dict):
+        """Called by the API's threads -> (http code, answer)."""
+        if command == "stop_all" or command == "axis/stop":       # at once, and also when remote is off
+            self._note("", "stop", "Stop (remote)")
+            self.stop_all()
+            return 200, dict(ok=True, accepted=True, command=command)
+        if command not in ("axis/rel", "axis/abs"):
+            return 404, dict(ok=False, accepted=False, command=command, error="unknown command")
+        ask = dict(command=command, body=body, done=threading.Event(), dropped=False, reply=None)
+        self._remote_asked.put(ask)
+        if not ask["done"].wait(REMOTE_WAIT_S):
+            ask["dropped"] = True
+            return 503, dict(ok=False, accepted=False, command=command, error="the stage window is busy, step dropped")
+        error = ask["reply"]
+        return (200 if not error else 409), dict(ok=not error, accepted=not error, command=command, error=error or "")
+
+    def _drain_remote(self):
+        try:
+            while True:
+                ask = self._remote_asked.get_nowait()
+                if not ask["dropped"]:
+                    try:
+                        ask["reply"] = self._remote_step(ask["command"], ask["body"])
+                    except Exception as e:
+                        ask["reply"] = str(e) or type(e).__name__
+                    ask["done"].set()
+        except queue.Empty:
+            pass
+        if not self._closing.is_set():
+            self.after(20, self._drain_remote)
+
+    def _remote_step(self, command, body) -> str:
+        """Start one step of X or Y. Returns why not, or ''."""
+        ax, key = body.get("axis"), "delta" if command == "axis/rel" else "position"
+        value = body.get(key)
+        if ax not in REMOTE_AXES:
+            return "axis must be X or Y"
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return f"{key} must be a number, in mm"
+        if not self._remote_on:
+            return "Remote X/Y is off in the stage window"
+        if self._is_locked() or self._auto_zeroing.is_set():
+            return "the stage is locked or Auto Zero is running"
+        if not self.conn[ax] or not self._contact:
+            return f"{ax} is not connected"
+        if not self._xy_known[ax] or not self.cfg.get(f"limits_{ax.lower()}"):
+            return f"the position of {ax} is not confirmed: run Auto Zero"
+        if any(self._busy[a] for a in REMOTE_AXES):
+            return "X or Y is still moving"
+        here = self._shown(ax)
+        step = value if key == "delta" else value - here
+        pulses = round(step * self._sign(ax) / self.pulse_mm[ax])
+        if not pulses:
+            return "the step is 0"
+        if abs(step) > REMOTE_MAX_STEP_MM + 1e-9:
+            return f"one step is at most {REMOTE_MAX_STEP_MM:g} mm"
+        lo, hi = self._remote_status()["limits"][ax]
+        if not lo <= here + step <= hi:
+            return f"outside the travel limits of {ax} ({lo:g} to {hi:g} mm)"
+        self._note(ax, "step", f"{ax} step {self._xy_text(step)} (remote)", step, "mm")
+        try:
+            self.api.move_by(ax.lower(), pulses * self.pulse_mm[ax])
+        except StageError as e:
+            self._report(f"Remote step {ax}", e)
+            return str(e)
+        self._busy[ax] = True          # until the next read says otherwise
+        return ""
 
     # ---- XY speed (calibrated SRC-101A levels) ----
     def _init_speed_range(self):
@@ -1426,6 +1532,7 @@ class PearlStageGUI(tk.Tk):
             self._auto_zeroing.clear()
 
     def _stop_all_button(self):
+        self._remote_off()
         self._note("", "stop", "Stop All (button)")
         self.stop_all()
 
@@ -1582,6 +1689,7 @@ class PearlStageGUI(tk.Tk):
             except Exception as e:
                 self.log(f"[KEYS] keyboard hook failed: {e}")
         if self.cfg["api_enabled"]:
+            self._drain_remote()
             threading.Thread(target=self._run_status_api, daemon=True).start()
         settings = load_mqtt_settings(CONFIG_PATH, self.cfg["mqtt_config"])
         if settings and mqtt is not None and settings["host"]:
@@ -1600,16 +1708,39 @@ class PearlStageGUI(tk.Tk):
                 url = urlsplit(self.path)
                 if url.path == "/api/status":
                     data = gui.api_state
-                elif url.path != "/api/inputs":
+                elif url.path not in ("/api/inputs", "/api/v1/status"):
                     return self.send_error(404)
                 elif self.client_address[0] != "127.0.0.1":
                     return self.send_error(403)
+                elif url.path == "/api/v1/status":
+                    data = gui._remote_status()
                 else:
                     args = dict(parse_qsl(url.query))
                     after = args.get("after", "")
                     data = gui._inputs_since(args.get("run", ""), int(after) if after.isdecimal() else 0)
+                self._answer(200, data)
+
+            def do_POST(self):
+                # The header keeps web pages out: a browser may not send it to another site unasked.
+                if self.client_address[0] != "127.0.0.1" or self.headers.get("X-Universal-Control") != "1" or self.headers.get("Origin"):
+                    return self.send_error(403)
+                prefix = "/api/v1/command/"
+                if not self.path.startswith(prefix):
+                    return self.send_error(404)
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                    if not 0 <= size <= 4096:
+                        raise ValueError
+                    asked = json.loads(self.rfile.read(size) or b"{}")
+                    if not isinstance(asked, dict):
+                        raise ValueError
+                except ValueError:
+                    return self._answer(400, dict(ok=False, accepted=False, error="the body must be a small JSON object"))
+                self._answer(*gui._remote_command(self.path[len(prefix):], asked))
+
+            def _answer(self, code, data):
                 body = json.dumps(data).encode()
-                self.send_response(200)
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
