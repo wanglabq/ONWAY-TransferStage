@@ -17,11 +17,15 @@ Kept from the old MotionControl.py: Z limits 0-17 mm, global keyboard
 shortcuts for Z, the status API on port 5000 (/api/status), MQTT to Home
 Assistant, and the monthly CSV log.
 
+/api/inputs (this PC only) lists what the user did in the window, for
+Recorder/PearlRecorder.py.
+
 The window follows the Transfer Star control panel (ui_theme.py).
 
 See INSTALL.md in the repository root.
 """
 import os, math, time, json, csv, queue, threading, configparser
+from collections import deque
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import ui_theme as ui
@@ -33,7 +37,7 @@ try:  # optional extras: the stage works without them
 except Exception:  # pragma: no cover
     keyboard = None
 try:
-    from flask import Flask, jsonify
+    from flask import Flask, abort, jsonify, request
 except Exception:  # pragma: no cover
     Flask = None
 try:
@@ -384,6 +388,9 @@ class PearlStageGUI(tk.Tk):
         self.EXTENT = (-DEFAULT_PLOT_RANGE_MM, DEFAULT_PLOT_RANGE_MM) * 2
         self._status_msg = ""
         self._log_lines = queue.Queue()
+        self._run = f"{time.time():.3f}"         # tells the recorder about a restart
+        self._inputs, self._input_n = deque(maxlen=5000), 0
+        self._input_lock = threading.Lock()
         self._pos_pulse = {"X": 0, "Y": 0, "Z": 0, "R": 0}
         self._busy = {"X": False, "Y": False, "Z": False, "R": False}
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
@@ -636,9 +643,33 @@ class PearlStageGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Log (log box + monthly CSV, as MotionControl.py)
     # ------------------------------------------------------------------
+    def _note(self, axis: str, action: str, text: str, value=None, unit="", kind="input"):
+        """One entry for the recorder. value: X/Y in mm, Z in mm, R in degrees, signs as shown."""
+        with self._input_lock:
+            self._input_n += 1
+            self._inputs.append(dict(n=self._input_n, time=time.time(), kind=kind, axis=axis, action=action,
+                                     value=None if value is None else round(value, 6), unit=unit, text=text))
+
+    def _shown(self, ax: str):
+        """Position as shown, in mm or degrees; None = not connected."""
+        if not self.conn[ax]:
+            return None
+        if ax in ZR_AXES:
+            return round(self._zr_pos(ax), 4)
+        return round(self._sign(ax) * self._pos_pulse[ax] * self.pulse_mm[ax], 5)
+
+    def _inputs_since(self, run: str, after: int) -> dict:
+        """Entries later than number `after` of this run; another run gets all of them."""
+        with self._input_lock:
+            new = [e for e in self._inputs if run != self._run or e["n"] > after]
+        return dict(run=self._run, inputs=new, position={ax: self._shown(ax) for ax in ("X", "Y", "Z", "R")},
+                    unknown=[ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]])
+
     def log(self, msg: str):
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         self._log_lines.put(f"{stamp}  {msg}")
+        if not msg.startswith(("[MQTT]", "[LOG]")):
+            self._note("", "", msg, kind="message")
         if self.cfg["save_log"]:
             try:
                 os.makedirs(self.cfg["log_root"], exist_ok=True)
@@ -660,6 +691,8 @@ class PearlStageGUI(tk.Tk):
 
     def _toggle_lock(self):
         self.locked.set(not self.locked.get())
+        self._note("", "lock" if self.locked.get() else "unlock",
+                   "Position locked (stops all axes)" if self.locked.get() else "Position unlocked")
         self._apply_lock_state()
 
     def _apply_lock_state(self):
@@ -689,6 +722,7 @@ class PearlStageGUI(tk.Tk):
 
     def _on_mirror(self, ax: str):
         self.cfg["mirror"][ax] = bool(self.mirror_var[ax].get())
+        self._note(ax, "mirror", f"Mirror {ax} {'on' if self.cfg['mirror'][ax] else 'off'}")
         self._setup_axes()
         save_config_value(CONFIG_PATH, "Display", f"mirror_{ax.lower()}", str(self.cfg["mirror"][ax]).lower())
 
@@ -752,6 +786,7 @@ class PearlStageGUI(tk.Tk):
         if new == old:
             return
         self.unit.set(new)
+        self._note("", "unit", f"X/Y unit {new}")
         for ax in ("X", "Y"):
             try:
                 step = float(self.rel_var[ax].get()) / UNITS[old][0] * UNITS[new][0]
@@ -837,11 +872,12 @@ class PearlStageGUI(tk.Tk):
                 ui.paint(b, name == self.unit.get())
         self.unit.trace_add("write", paint_units)
         paint_units()
-        self._control(ui.toggle(row, "Hold to jog", self.jog_enabled, width=12)).pack(side="left", padx=(10, 14))
+        self._control(ui.toggle(row, "Hold to jog", self.jog_enabled, lambda: self._note(
+            "", "setting", f"Hold to jog {'on' if self.jog_enabled.get() else 'off'}"), 12)).pack(side="left", padx=(10, 14))
         ui.label(row, "Position").pack(side="left", padx=(0, 6))
         self.lock_btn = ui.button(row, "Unlock", self._toggle_lock, 7)
         self.lock_btn.pack(side="left")
-        self.stop_btn = ui.stop_button(row, "Stop All", self.stop_all, 17, big=True)
+        self.stop_btn = ui.stop_button(row, "Stop All", self._stop_all_button, 17, big=True)
         self.stop_btn.pack(side="right", padx=(16, 0))
 
     def _axis_table(self, parent, axes, accel):
@@ -866,10 +902,10 @@ class PearlStageGUI(tk.Tk):
                 if xy:
                     move = (sgn, 0) if ax == "X" else (0, -sgn)
                     self._tap_hold(b, lambda m=move: self._step_move(*m), lambda m=move: self._start_hold_xy(*m),
-                                   self._stop_xy)
+                                   self._release_xy)
                 else:
                     self._tap_hold(b, lambda s=sgn, a=ax: self._zr_rel(a, s), lambda s=sgn, a=ax: self._zr_hold(a, s),
-                                   lambda a=ax: self._zr_stop(a))
+                                   lambda a=ax: self._zr_release(a))
             self._field(t, ax, "rel", 6).grid(column=4, **put)
             ui.label(t, **unit).grid(column=6, **put)
             self._field(t, ax, "speed", 6, on_enter=self._send_xy_speed if xy else self._zr_set_motion).grid(column=7, **put)
@@ -917,7 +953,7 @@ class PearlStageGUI(tk.Tk):
                     continue
                 self._control(b)
                 self._tap_hold(b, lambda dx=dx, dy=dy: self._step_move(dx, dy),
-                               lambda dx=dx, dy=dy: self._start_hold_xy(dx, dy), self._stop_xy)
+                               lambda dx=dx, dy=dy: self._start_hold_xy(dx, dy), self._release_xy)
 
         row = ui.frame(card)
         row.pack(fill="x", padx=8, pady=(4, 6))
@@ -973,12 +1009,13 @@ class PearlStageGUI(tk.Tk):
             if sgn:
                 b = self._control(ui.button(btns, text, width=8, height=2), "Z")
                 self._tap_hold(b, lambda s=sgn: self._zr_rel("Z", s), lambda s=sgn: self._zr_hold("Z", s),
-                               lambda: self._zr_stop("Z"))
+                               lambda: self._zr_release("Z"))
             else:
-                b = ui.stop_button(btns, text, lambda: self._zr_stop("Z"), 8, height=2)
+                b = ui.stop_button(btns, text, lambda: self._zr_stop_button("Z"), 8, height=2)
             b.pack(fill="x", pady=(0, 4))
         row = self._zr_bottom(body, "Z")
-        self.kb_btn = ui.toggle(row, "Keyboard Z", self.kb_enabled, width=11)
+        self.kb_btn = ui.toggle(row, "Keyboard Z", self.kb_enabled, lambda: self._note(
+            "Z", "setting", f"Keyboard Z {'on' if self.kb_enabled.get() else 'off'}"), 11)
         self.kb_btn.pack(side="left", padx=(0, 4))
         if keyboard is None:
             self.kb_btn.configure(state="disabled", text="No keyboard")
@@ -995,7 +1032,7 @@ class PearlStageGUI(tk.Tk):
             f"Limits: {lo:g} to {hi:g}\u00b0."))
         self._axis_table(card, ("R",), accel=True)
         row = self._zr_bottom(card, "R")
-        ui.stop_button(row, "Stop", lambda: self._zr_stop("R"), 10).pack(side="left")
+        ui.stop_button(row, "Stop", lambda: self._zr_stop_button("R"), 10).pack(side="left")
 
     def _zr_bottom(self, parent, ax):
         row = ui.frame(parent)
@@ -1106,7 +1143,15 @@ class PearlStageGUI(tk.Tk):
         x, y = self._from_canvas(event.x, event.y)
         if self._clamp_plot(x, y) != (x, y):   # outside the travel
             return
+        if not self._xy_blocked():
+            for ax, v in (("X", x), ("Y", y)):
+                if self.conn[ax]:
+                    self._note(ax, "go to", f"{ax} go to {self._xy_text(v)} (plot double-click)", v, "mm")
         self.goto_xy_mm(self._sign("X") * x, self._sign("Y") * y)
+
+    def _xy_text(self, mm: float) -> str:
+        factor, fmt = UNITS[self.unit.get()]
+        return f"{fmt.format(mm * factor)} {self.unit.get()}"
 
     @staticmethod
     def _number(text: str):
@@ -1130,6 +1175,8 @@ class PearlStageGUI(tk.Tk):
             note = "" if target == value else f" (its limit; you typed {value:g})"
             if not messagebox.askyesno("Confirm move", f"Move {ax} to {target:g} {unit}{note}?"):
                 return
+            self._note(ax, "go to", f"{ax} go to {target:g} {unit} (typed)", target / self._u() if xy else target,
+                       "mm" if xy else unit)
             if xy:
                 mm = self._sign(ax) * value / self._u()
                 self.goto_xy_mm(mm if ax == "X" else None, mm if ax == "Y" else None)
@@ -1140,6 +1187,7 @@ class PearlStageGUI(tk.Tk):
 
     def _ask_go_to_zero(self):
         if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?"):
+            self._note("X/Y", "go to", "X/Y go to 0 (button)", 0.0, "mm")
             self.go_to_zero()
 
     def go_to_zero(self):
@@ -1178,6 +1226,8 @@ class PearlStageGUI(tk.Tk):
             if not pulses:
                 self._set_status(f"{ax}: Relative must be a number above 0.")
                 continue
+            step = direction * self._sign(ax) * self._get_step_mm(ax)
+            self._note(ax, "step", f"{ax} step {self._xy_text(step)}", step, "mm")
             try:
                 self.api.move_by(ax.lower(), direction * pulses * self.pulse_mm[ax])
             except StageError as e:
@@ -1187,6 +1237,9 @@ class PearlStageGUI(tk.Tk):
         if self._xy_blocked():
             return
         for ax, direction in self._motor_dirs(dx, dy):
+            speed = (self._applied.get(ax) or {}).get("mmPerSec") or 0.0
+            shown = direction * self._sign(ax)
+            self._note(ax, "hold", f"{ax} hold {'+' if shown > 0 else '-'} at {speed:.3f} mm/s", shown * speed, "mm/s")
             try:
                 self.api.hold(ax.lower(), direction, HOLD_PULSES)
             except StageError as e:
@@ -1201,7 +1254,12 @@ class PearlStageGUI(tk.Tk):
                 except StageError as e:
                     self._report(f"Stop {ax}", e)
 
+    def _release_xy(self):
+        self._note("X/Y", "release", "X/Y released (stops)")
+        self._stop_xy()
+
     def _stop_xy_button(self):
+        self._note("X/Y", "stop", "Stop X/Y (button)")
         self._stop_xy()
         self.log("[STOP] X/Y")
 
@@ -1257,6 +1315,7 @@ class PearlStageGUI(tk.Tk):
         """One speed for both axes; each runs at its closest controller level."""
         if self._xy_blocked():
             return
+        self._note("X/Y", "speed", f"X/Y speed {value:g} mm/s", value, "mm/s")
         self.speed_mm = value
         for ax in ("X", "Y"):
             if self.conn[ax]:
@@ -1286,6 +1345,7 @@ class PearlStageGUI(tk.Tk):
                                    "Make sure nothing on the XY stage can collide. Press Stop at any time to abort. "
                                    "Continue?"):
             return
+        self._note("/".join(axes), "auto zero", "Auto Zero " + "/".join(axes))
         self.log("[AUTO ZERO] start " + "/".join(axes))
         self._goto_stop.set()
         self._goto_stop = threading.Event()
@@ -1339,6 +1399,10 @@ class PearlStageGUI(tk.Tk):
                 self._apply_speed(ax)
             self._auto_zeroing.clear()
 
+    def _stop_all_button(self):
+        self._note("", "stop", "Stop All (button)")
+        self.stop_all()
+
     def stop_all(self):
         """Big Stop: every axis, X Y Z R; also aborts Auto Zero."""
         try:
@@ -1383,21 +1447,34 @@ class PearlStageGUI(tk.Tk):
         step = self._number(self.rel_var[ax].get())
         if not step or step < 0:
             return self._set_status(f"{ax}: Relative must be a number above 0.")
+        self._note(ax, "step", f"{ax} step {step * sgn:+g} {ZR_UNIT[ax]}", step * sgn, ZR_UNIT[ax])
         self._zr_move_to(ax, self._zr_pos(ax) + step * sgn, "REL")
 
     def _zr_home(self, ax):
         if self._zr_ok(ax) and messagebox.askyesno("Confirm move", f"Move {ax} to 0 {ZR_UNIT[ax]}?") and self._zr_ok(ax):
+            self._note(ax, "go to", f"{ax} go to 0 {ZR_UNIT[ax]} (button)", 0.0, ZR_UNIT[ax])
             self._zr_move_to(ax, 0.0, "HOME")
 
     def _zr_hold(self, ax, direction: int):
         """Move toward the limit at the axis' speed until the button is released."""
         if not self._zr_ok(ax):
             return
+        speed = (self._motion.get(ax) or {}).get("speed") or 0.0
+        self._note(ax, "hold", f"{ax} hold {'+' if direction > 0 else '-'} at {speed:.3f} {ZR_UNIT[ax]}/s",
+                   direction * speed, f"{ZR_UNIT[ax]}/s")
         try:
             self.api.hold(ax.lower(), direction, HOLD_PULSES)
             self.log(f"[JOG] {ax} {'+' if direction > 0 else '-'}")
         except StageError as e:
             self._report(f"Jog {ax}", e)
+
+    def _zr_release(self, ax):
+        self._note(ax, "release", f"{ax} released (stops)")
+        self._zr_stop(ax)
+
+    def _zr_stop_button(self, ax):
+        self._note(ax, "stop", f"Stop {ax} (button)")
+        self._zr_stop(ax)
 
     def _zr_stop(self, ax):
         if not self.conn[ax]:
@@ -1434,6 +1511,7 @@ class PearlStageGUI(tk.Tk):
                            f"Accel {old.get('accel', float('nan')):.3f} \u2192 {accel:.3f} {u}/s\u00b2"):
             self._fill_motion(ax, force=True)
             return
+        self._note(ax, "speed", f"{ax} speed {speed:g} {u}/s, acc {accel:g} {u}/s\u00b2", speed, f"{u}/s")
         try:
             self._motion[ax] = self.api.set_motion(ax.lower(), speed, accel)
             self.log(f"[PARAM] {ax} speed {speed:.3f} {u}/s, accel {accel:.3f} {u}/s\u00b2")
@@ -1478,6 +1556,12 @@ class PearlStageGUI(tk.Tk):
         @app.route("/api/status")
         def status():
             return jsonify(self.api_state)
+
+        @app.route("/api/inputs")
+        def inputs():
+            if request.remote_addr != "127.0.0.1":
+                abort(403)
+            return jsonify(self._inputs_since(request.args.get("run", ""), request.args.get("after", 0, int)))
 
         try:
             import logging
@@ -1538,6 +1622,7 @@ class PearlStageGUI(tk.Tk):
         target = self._zr_clamp("Z", self._zr_pos("Z") + step)
         if abs(target - self._zr_pos("Z")) < 1e-7:
             return
+        self._note("Z", "step", f"Z step {step:+g} mm (keyboard)", step, "mm")
         try:
             self.api.move_to("z", round(target * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
             self.log(f"[STEP] Z {'UP' if step > 0 else 'DOWN'} {abs(step):.3f} mm")
@@ -1546,6 +1631,8 @@ class PearlStageGUI(tk.Tk):
 
     def _key_jog_start(self, direction, speed, accel):
         """Hold-to-move at a jog speed; the axis' own speed is restored on release."""
+        self._note("Z", "hold", f"Z hold {'+' if direction > 0 else '-'} at {speed:.3f} mm/s (keyboard)",
+                   direction * speed, "mm/s")
         try:
             self._jog_restore = dict(self._motion.get("Z") or {})
             self.api.set_motion("z", speed, accel)
@@ -1559,6 +1646,7 @@ class PearlStageGUI(tk.Tk):
         if not self._key_jog:
             return
         self._key_jog = False
+        self._note("Z", "release", "Z released (keyboard, stops)")
         self._zr_stop("Z")
         r = getattr(self, "_jog_restore", {})
         if r.get("speed") and r.get("accel"):
