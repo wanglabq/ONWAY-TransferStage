@@ -69,6 +69,10 @@ SPEED_CAL_FILE = "speed_calibration.json"
 # the next start. The API checks it against the controllers; if they were moved
 # or switched off meanwhile, X/Y moves are refused until Auto Zero.
 XY_POSITION_PATH = os.path.join(BASE_DIR, "xy_position.json")
+# Controller counts the counter may have shifted while the program was closed
+# (0.1 mm at level 24). Shifts up to 0.05 mm were seen with nothing connected.
+# Such a shift is followed; a larger one needs Auto Zero.
+XY_RESUME_TOLERANCE = 10_000
 # After Auto Zero, moves stay this far inside the measured stroke ends. 0.3 mm
 # covers the end-stop overcount Auto Zero leaves (25-170 um) and the ~1-2 %
 # open-loop error of long moves. Touching an end shifts the coordinate.
@@ -383,6 +387,7 @@ class PearlStageGUI(ctk.CTk):
         self._xy_known = {"X": False, "Y": False}   # the API vouches for the position
         self._xy_lost = set()                       # Auto Zero needed before moving
         self._xy_zeroing = set()
+        self._xy_restored = set()                   # first read since the start done
         self.api_state = {}
         self.mqtt = None
 
@@ -456,6 +461,7 @@ class PearlStageGUI(ctk.CTk):
                 saved = self._xy_saved.get(ax)
                 spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
                                      if saved and saved.get("port") == port else None)
+                spec[k]["resumeTolerance"] = XY_RESUME_TOLERANCE
                 if port.upper() == "SIM":
                     spec[k]["simulate"] = {"busyPolls": 3}
                 else:
@@ -564,6 +570,11 @@ class PearlStageGUI(ctk.CTk):
                 return
             entry = {"port": self.cfg[f"port_{ax.lower()}"], **tracking}
             old = self._xy_saved.get(ax)
+            if ax not in self._xy_restored:
+                self._xy_restored.add(ax)
+                if old:
+                    self.log(f"[POSITION] {ax} restored: {entry['pos'] * self.PULSE_MM:+.4f} mm"
+                             f" (counter shifted {entry['raw'] - old['raw']:+d} while closed)")
             if entry != old:
                 self._xy_saved[ax] = entry
                 if not self._write_xy():   # try again at the next read
