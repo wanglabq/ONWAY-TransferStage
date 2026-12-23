@@ -261,7 +261,7 @@ class Stage(Source):
             if rec:
                 rec.note("Stage", e["text"], e["kind"], e["axis"], e["action"], e["value"], e["unit"], e["time"])
         if state["unknown"]:
-            return True, f"Ready ({', '.join(state['unknown'])} position not known: Auto Zero needed)"
+            return True, f"Ready ({', '.join(state['unknown'])} position not confirmed: Auto Zero needed)"
         return True, "Ready"
 
 

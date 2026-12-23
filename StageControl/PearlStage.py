@@ -71,7 +71,9 @@ SPEED_CAL_FILE = "speed_calibration.json"
 # The controllers keep only their raw counter, so the position tracked across
 # speed levels is saved here whenever X/Y are idle and handed back to the API at
 # the next start. The API checks it against the controllers; if they were moved
-# or switched off meanwhile, X/Y moves are refused until Auto Zero.
+# or switched off meanwhile, the last position is shown as not confirmed (" ?").
+# X/Y can still be moved then, but without travel limits: a hold runs until
+# release or until the controller feels the end, and steps go 1 mm at most.
 XY_POSITION_PATH = os.path.join(BASE_DIR, "xy_position.json")
 # Controller counts the counter may have shifted while the program was closed
 # (0.1 mm at level 24). Shifts up to 0.05 mm were seen with nothing connected.
@@ -230,6 +232,17 @@ def load_xy_position(path: str) -> dict:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return {ax: data[ax] for ax in ("X", "Y") if isinstance(data.get(ax), dict)}
+    except Exception:
+        return {}
+
+
+def load_last_xy(path: str) -> dict:
+    """Where X/Y were last, confirmed or not: {"X": {"port", "pos"}, ...}."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        found = {**(data.get("last") or {}), **{ax: data[ax] for ax in ("X", "Y") if ax in data}}
+        return {ax: {"port": e["port"], "pos": float(e["pos"])} for ax, e in found.items() if math.isfinite(float(e["pos"]))}
     except Exception:
         return {}
 
@@ -398,9 +411,11 @@ class PearlStageGUI(tk.Tk):
         self.conn = {"X": False, "Y": False, "Z": False, "R": False}
         self._xy_lock = threading.Lock()
         self._xy_saved = load_xy_position(XY_POSITION_PATH)
+        self._xy_last = load_last_xy(XY_POSITION_PATH)   # shown when the position is not confirmed
         self._xy_save_failed = False
         self._xy_known = {"X": False, "Y": False}   # the API vouches for the position
-        self._xy_lost = set()                       # Auto Zero needed before moving
+        self._xy_lost = set()                       # position not confirmed since the last run
+        self._xy_at_end = {"X": False, "Y": False}
         self._xy_zeroing = set()
         self._xy_restored = set()                   # first read since the start done
         self.api_state = {}
@@ -479,6 +494,9 @@ class PearlStageGUI(tk.Tk):
                 spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
                                      if saved and saved.get("port") == port else None)
                 spec[k]["resumeTolerance"] = XY_RESUME_TOLERANCE
+                last = self._xy_last.get(ax)
+                spec[k]["allowUnconfirmed"] = True
+                spec[k]["lastPosition"] = last["pos"] if last and last["port"] == port else None
                 if port.upper() == "SIM":
                     spec[k]["simulate"] = {"busyPolls": 3}
                 else:
@@ -551,14 +569,14 @@ class PearlStageGUI(tk.Tk):
         self._xy_known[ax] = False
         self._xy_lost.add(ax)
         self._forget_xy(ax)
-        self._set_status(f"{', '.join(sorted(self._xy_lost))}: position not known since the last run. "
-                         "Run Auto Zero before moving.")
-        self.log(f"[POSITION] {ax} not known: Auto Zero needed")
+        self._set_status(f"{', '.join(sorted(self._xy_lost))}: last recorded position, not confirmed. "
+                         "No travel limits: watch the stage. Run Auto Zero when it is clear.")
+        self.log(f"[POSITION] {ax} not confirmed: showing the last recorded position, Auto Zero needed")
 
     def _write_xy(self):
         """Call with _xy_lock held."""
         try:
-            save_xy_position(XY_POSITION_PATH, self._xy_saved)
+            save_xy_position(XY_POSITION_PATH, {**self._xy_saved, "last": self._xy_last})
             self._xy_save_failed = False
             return True
         except OSError as e:
@@ -569,7 +587,10 @@ class PearlStageGUI(tk.Tk):
 
     def _forget_xy(self, ax):
         with self._xy_lock:
-            if self._xy_saved.pop(ax, None) is not None and not self._write_xy():
+            old = self._xy_saved.pop(ax, None)
+            if old is not None:
+                self._xy_last[ax] = {"port": old["port"], "pos": old["pos"]}
+            if old is not None and not self._write_xy():
                 # A stale entry must not be trusted later.
                 try:
                     os.remove(XY_POSITION_PATH)
@@ -583,8 +604,18 @@ class PearlStageGUI(tk.Tk):
             self._xy_known[ax] = bool(tracking)
             if tracking:
                 self._xy_lost.discard(ax)
-            if not tracking or st.get("busy") or ax in self._xy_zeroing:
+            if st.get("busy") or ax in self._xy_zeroing:
                 return
+            estimate = st.get("estimate")
+            if not tracking:
+                if estimate:
+                    last = {"port": self.cfg[f"port_{ax.lower()}"], "pos": estimate["pos"]}
+                    if last != self._xy_last.get(ax):
+                        old, self._xy_last[ax] = self._xy_last.get(ax), last
+                        if not self._write_xy():   # try again at the next read
+                            self._xy_last[ax] = old or {"port": "", "pos": 0.0}
+                return
+            self._xy_last.pop(ax, None)
             entry = {"port": self.cfg[f"port_{ax.lower()}"], **tracking}
             old = self._xy_saved.get(ax)
             if ax not in self._xy_restored:
@@ -615,6 +646,10 @@ class PearlStageGUI(tk.Tk):
             text = "no travel limits yet - run Auto Zero first"
         elif "outside pulse limits" in text:
             text = "target is outside the travel limits"
+        elif "not confirmed" in text:
+            text = "position not confirmed, so 1 mm at most. Hold an arrow to go further, or run Auto Zero"
+        elif "Jog needs speed level" in text:
+            text = "too slow to hold while the position is not confirmed. Choose Speed 0.25 or more"
         self._set_status(f"{what}: {text}")
         self.log(f"[ERR] {what}: {text}")
 
@@ -917,7 +952,9 @@ class PearlStageGUI(tk.Tk):
     def _build_xy(self, card):
         lo, hi = self.speed_range or (0, 0)
         self._title(card, "X / Y", "X / Y", (
-            "Position: type a position and press Enter to go there. A red ? means the position is not known: run Auto Zero.\n\n"
+            "Position: type a position and press Enter to go there. A red ? means it is the last recorded position, not confirmed. "
+            "You can still move: hold an arrow, or steps up to 1 mm. There are no travel limits then, so watch the "
+            "stage, and run Auto Zero when it is clear.\n\n"
             "Relative: the step of the - and + buttons and of the arrows. Click = one step, hold = move until release.\n\n"
             f"Speed: X and Y share one speed. Type {lo:.2f} to {hi:.2f} mm/s and press Enter, or use the Speed boxes. "
             "The controllers have fixed speed levels, so each axis shows the real speed it runs at.\n\n"
@@ -1143,6 +1180,9 @@ class PearlStageGUI(tk.Tk):
         x, y = self._from_canvas(event.x, event.y)
         if self._clamp_plot(x, y) != (x, y):   # outside the travel
             return
+        doubt = self._doubt("X", "Y")
+        if doubt and not messagebox.askyesno("Confirm move", "Move X and Y there?" + doubt):
+            return
         if not self._xy_blocked():
             for ax, v in (("X", x), ("Y", y)):
                 if self.conn[ax]:
@@ -1173,7 +1213,7 @@ class PearlStageGUI(tk.Tk):
             target = value if xy else self._zr_clamp(ax, value)
             unit = self.unit.get() if xy else ZR_UNIT[ax]
             note = "" if target == value else f" (its limit; you typed {value:g})"
-            if not messagebox.askyesno("Confirm move", f"Move {ax} to {target:g} {unit}{note}?"):
+            if not messagebox.askyesno("Confirm move", f"Move {ax} to {target:g} {unit}{note}?{self._doubt(ax)}"):
                 return
             self._note(ax, "go to", f"{ax} go to {target:g} {unit} (typed)", target / self._u() if xy else target,
                        "mm" if xy else unit)
@@ -1185,8 +1225,13 @@ class PearlStageGUI(tk.Tk):
         finally:
             self.focus_set()   # show the live position again
 
+    def _doubt(self, *axes) -> str:
+        """Warning for a move to a position that is not confirmed."""
+        bad = [ax for ax in axes if ax in ("X", "Y") and self.conn[ax] and not self._xy_known[ax]]
+        return f"\n\nThe position of {' and '.join(bad)} is not confirmed: watch the stage." if bad else ""
+
     def _ask_go_to_zero(self):
-        if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?"):
+        if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?" + self._doubt("X", "Y")):
             self._note("X/Y", "go to", "X/Y go to 0 (button)", 0.0, "mm")
             self.go_to_zero()
 
@@ -1392,7 +1437,7 @@ class PearlStageGUI(tk.Tk):
                 self._range_dirty = True
                 save_config_value(CONFIG_PATH, "Motion", f"limits_{ax.lower()}", "")
             ok = f" ({', '.join(d.split()[0] for d in done)} already zeroed)" if done else ""
-            self._set_status(f"Auto zero stopped: {e}. Position not zeroed{ok}; run Auto Zero again before moving.")
+            self._set_status(f"Auto zero stopped: {e}. Position not confirmed{ok}; run Auto Zero again.")
             self.log(f"[AUTO ZERO] stopped: {e}")
         finally:
             for ax in axes:
@@ -1672,6 +1717,11 @@ class PearlStageGUI(tk.Tk):
                             self._busy[ax] = bool(st.get("busy"))
                             if ax in ("X", "Y"):
                                 self._track_xy(ax, st)
+                                at_end = bool(st.get("strokeEnd")) and not self._xy_known[ax]
+                                if at_end and not self._xy_at_end[ax] and not self._auto_zeroing.is_set():
+                                    self._set_status(f"{ax}: end of travel reached, stopped by the controller.")
+                                    self.log(f"[POSITION] {ax} reached the end of its travel")
+                                self._xy_at_end[ax] = at_end
                             if ax in ZR_AXES and not st.get("busy"):
                                 self._zr_gui_move[ax] = False
                     failures = 0
