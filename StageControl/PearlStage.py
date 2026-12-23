@@ -100,6 +100,10 @@ def _jog_slow(value, default):
     return value if value and value > 0 else default
 
 
+def _positive(value):
+    return value if value is not None and math.isfinite(value) and value > 0 else None
+
+
 def _resolve(path: str) -> str:
     return path if not path or os.path.isabs(path) else os.path.normpath(os.path.join(BASE_DIR, path))
 
@@ -144,7 +148,8 @@ def load_config(path: str) -> dict:
         use_axes=use_axes, single_axis=single,
         port_x=get("Hardware", "port_x", "COM10").strip(),
         port_y=get("Hardware", "port_y", "COM11").strip(),
-        pulse_mm=get("Motion", "pulse_mm", DEFAULT_PULSE_MM, float),
+        pulse_mm={ax: _positive(get("Motion", f"pulse_mm_{ax.lower()}", None, float))
+                  or _positive(get("Motion", "pulse_mm", None, float)) or DEFAULT_PULSE_MM for ax in ("X", "Y")},
         speed_mm_s=get("Motion", "speed_mm_s", None, float),
         plot_range_mm=plot_range_mm,
         limit_margin_mm=max(0.0, get("Motion", "limit_margin_mm", DEFAULT_LIMIT_MARGIN_MM, float)),
@@ -152,6 +157,7 @@ def load_config(path: str) -> dict:
         minus_end_pulses_y=get("Motion", "minus_end_pulses_y", None, int),
         limits_x=_parse_pair(get("Motion", "limits_x", "")),
         limits_y=_parse_pair(get("Motion", "limits_y", "")),
+        mirror={"X": flag("Display", "mirror_x", False), "Y": flag("Display", "mirror_y", True)},
         units=get("Display", "units", "um").strip().replace("um", "\u00b5m"),
         zr_enabled=flag("ZR", "enabled", True),
         zr_port=get("ZR", "port", "COM5").strip(),
@@ -365,7 +371,7 @@ class PearlStageGUI(ctk.CTk):
         self.speed_mm = self.cfg["speed_mm_s"]
         self.speed_range = None
         self._applied = {}
-        self.PULSE_MM = float(self.cfg["pulse_mm"])
+        self.pulse_mm = self.cfg["pulse_mm"]        # {"X": mm per level-24 count, "Y": ...}
         self.unit = ctk.StringVar(value=self.cfg["units"] if self.cfg["units"] in UNITS else "mm")
         self.active = {
             "X": self.cfg["use_axes"] == 2 or self.cfg["single_axis"] == "X",
@@ -411,7 +417,8 @@ class PearlStageGUI(ctk.CTk):
         self.locked = ctk.BooleanVar(value=False)
         self.kb_enabled = ctk.BooleanVar(value=self.cfg["keyboard"] and keyboard is not None)
         self.step_var = ctk.StringVar(value="100" if self.unit.get() == "\u00b5m" else "0.10")
-        self.y_mirror = ctk.BooleanVar(value=True)
+        # The switches; code reads cfg["mirror"], which other threads may use too.
+        self.mirror_var = {ax: ctk.BooleanVar(value=on) for ax, on in self.cfg["mirror"].items()}
         self._goto_thread = None
         self._goto_stop = threading.Event()
         self._lock_controls = []
@@ -454,7 +461,7 @@ class PearlStageGUI(ctk.CTk):
                 if not self.active[ax]:
                     continue
                 k = ax.lower()
-                spec[k] = {"pulsesPerMm": 1.0 / self.PULSE_MM, "limits": self.cfg[f"limits_{k}"]}
+                spec[k] = {"pulsesPerMm": 1.0 / self.pulse_mm[ax], "limits": self.cfg[f"limits_{k}"]}
                 if self.levels and k in self.levels:
                     spec[k]["levels"] = {str(l): e for l, e in self.levels[k].items()}
                 port = self.cfg[f"port_{k}"]
@@ -573,7 +580,7 @@ class PearlStageGUI(ctk.CTk):
             if ax not in self._xy_restored:
                 self._xy_restored.add(ax)
                 if old:
-                    self.log(f"[POSITION] {ax} restored: {entry['pos'] * self.PULSE_MM:+.4f} mm"
+                    self.log(f"[POSITION] {ax} restored: {self._sign(ax) * entry['pos'] * self.pulse_mm[ax]:+.4f} mm"
                              f" (counter shifted {entry['raw'] - old['raw']:+d} while closed)")
             if entry != old:
                 self._xy_saved[ax] = entry
@@ -664,19 +671,18 @@ class PearlStageGUI(ctk.CTk):
     # ------------------------------------------------------------------
     # XY mapping (as SRC_Controller.py)
     # ------------------------------------------------------------------
-    def _motor_dir_from_display_dy(self, dy: int) -> int:
-        if dy == 0:
-            return 0
-        motor_dy = -dy
-        if self.y_mirror.get():
-            motor_dy = -motor_dy
-        return motor_dy
+    def _sign(self, ax: str) -> int:
+        """Shown position (readout, plot, arrows) = sign * motor position."""
+        return -1 if self.cfg["mirror"][ax] else 1
 
-    def _motor_to_plot_y(self, y_motor_mm: float) -> float:
-        y_disp = -y_motor_mm
-        if self.y_mirror.get():
-            y_disp = -y_disp
-        return -y_disp
+    def _motor_dirs(self, dx: int, dy: int):
+        """Arrow (dx right, dy down) -> [(axis, motor direction)] for the connected axes."""
+        return [(ax, d * self._sign(ax)) for ax, d in (("X", dx), ("Y", -dy)) if d and self.conn[ax]]
+
+    def _on_mirror(self, ax: str):
+        self.cfg["mirror"][ax] = bool(self.mirror_var[ax].get())
+        self._setup_axes()
+        save_config_value(CONFIG_PATH, "Display", f"mirror_{ax.lower()}", str(self.cfg["mirror"][ax]).lower())
 
     def _u(self) -> float:
         return UNITS[self.unit.get()][0]
@@ -687,9 +693,9 @@ class PearlStageGUI(ctk.CTk):
             return (-h, h, -h, h)
         h = DEFAULT_PLOT_RANGE_MM
         lx, ly = self.cfg.get("limits_x"), self.cfg.get("limits_y")
-        xs = [v * self.PULSE_MM for v in lx] if lx else [-h, h]
-        ys = sorted(self._motor_to_plot_y(v * self.PULSE_MM) for v in ly) if ly else [-h, h]
-        return (min(xs), max(xs), ys[0], ys[1])
+        xs = sorted(self._sign("X") * v * self.pulse_mm["X"] for v in lx) if lx else [-h, h]
+        ys = sorted(self._sign("Y") * v * self.pulse_mm["Y"] for v in ly) if ly else [-h, h]
+        return (xs[0], xs[1], ys[0], ys[1])
 
     def _clamp_plot(self, x: float, y: float):
         x0, x1, y0, y1 = self.EXTENT
@@ -803,13 +809,14 @@ class PearlStageGUI(ctk.CTk):
         self.lock_cb = ctk.CTkCheckBox(row, text="Lock", variable=self.locked, font=self.small_font,
                                        command=self._apply_lock_state, width=1)
         self.lock_cb.grid(row=0, column=1, sticky="w")
-        self.mirror_sw = ctk.CTkSwitch(row, text="Y Mirror", variable=self.y_mirror, font=self.small_font,
-                                       command=self._setup_axes)
-        self.mirror_sw.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self._lock_controls.append(self.mirror_sw)
+        for i, ax in enumerate(("X", "Y")):
+            sw = ctk.CTkSwitch(row, text=f"{ax} Mirror", variable=self.mirror_var[ax], font=self.small_font,
+                               command=lambda ax=ax: self._on_mirror(ax))
+            sw.grid(row=1 + i, column=0, columnspan=2, sticky="w", pady=(8 if i == 0 else 4, 0))
+            self._lock_controls.append(sw)
         self.unit_btn = ctk.CTkSegmentedButton(row, values=list(UNITS), variable=self.unit,
                                                command=self._on_unit_change, font=self.small_font)
-        self.unit_btn.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.unit_btn.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         step_row = ctk.CTkFrame(mid, fg_color="transparent")
         step_row.grid(row=2, column=0, sticky="ew", padx=10, pady=(10, 6))
@@ -998,9 +1005,7 @@ class PearlStageGUI(ctk.CTk):
             return
         u = self._u()
         x_plot, y_plot = self._clamp_plot(float(event.xdata) / u, float(event.ydata) / u)
-        y_display = -y_plot
-        y_motor = y_display if self.y_mirror.get() else -y_display
-        self.goto_xy_mm(x_plot, y_motor)
+        self.goto_xy_mm(self._sign("X") * x_plot, self._sign("Y") * y_plot)
 
     def go_to_zero(self):
         self.goto_xy_mm(0.0, 0.0)
@@ -1021,7 +1026,7 @@ class PearlStageGUI(ctk.CTk):
                 return
             if self.conn[ax]:
                 try:
-                    self.api.move_to(ax.lower(), round(mm / self.PULSE_MM) * self.PULSE_MM)
+                    self.api.move_to(ax.lower(), round(mm / self.pulse_mm[ax]) * self.pulse_mm[ax])
                 except StageError as e:
                     self._report(f"Go to {ax}", e)
 
@@ -1033,27 +1038,20 @@ class PearlStageGUI(ctk.CTk):
             return 0.0
 
     def _step_move(self, dx: int, dy: int):
-        step_mm = int(self._get_step_mm() / self.PULSE_MM) * self.PULSE_MM
+        step_mm = self._get_step_mm()
         if self._is_locked() or step_mm <= 0:
             return
-        moves = []
-        if dx and self.conn["X"]:
-            moves.append(("X", step_mm if dx > 0 else -step_mm))
-        if dy and self.conn["Y"]:
-            moves.append(("Y", step_mm if self._motor_dir_from_display_dy(dy) > 0 else -step_mm))
-        for ax, mm in moves:
+        for ax, direction in self._motor_dirs(dx, dy):
+            pulses = round(step_mm / self.pulse_mm[ax])
+            if not pulses:
+                continue
             try:
-                self.api.move_by(ax.lower(), mm)
+                self.api.move_by(ax.lower(), direction * pulses * self.pulse_mm[ax])
             except StageError as e:
                 self._report(f"Step {ax}", e)
 
     def _start_hold_xy(self, dx: int, dy: int):
-        moves = []
-        if dx and self.conn["X"]:
-            moves.append(("X", 1 if dx > 0 else -1))
-        if dy and self.conn["Y"]:
-            moves.append(("Y", 1 if self._motor_dir_from_display_dy(dy) > 0 else -1))
-        for ax, direction in moves:
+        for ax, direction in self._motor_dirs(dx, dy):
             try:
                 self.api.hold(ax.lower(), direction, HOLD_PULSES)
             except StageError as e:
@@ -1083,7 +1081,7 @@ class PearlStageGUI(ctk.CTk):
             self.speed_range = (lo, hi)
             if self.speed_mm is None or not (lo <= self.speed_mm <= hi):
                 table = self.levels.get("x") or next(iter(self.levels.values()))
-                self.speed_mm = min(hi, max(lo, table[MOVE_SPEED]["speed"] * self.PULSE_MM))
+                self.speed_mm = min(hi, max(lo, table[MOVE_SPEED]["speed"] * self.pulse_mm["X"]))
 
     def _apply_speed(self, ax: str):
         try:
@@ -1156,7 +1154,7 @@ class PearlStageGUI(ctk.CTk):
         self._forget_xy(ax)
         try:
             result = self.api.auto_zero(ax.lower(), minus_end_pulses=self.cfg.get(key),
-                                        margin=round(self.cfg["limit_margin_mm"] / self.PULSE_MM),
+                                        margin=round(self.cfg["limit_margin_mm"] / self.pulse_mm[ax]),
                                         level=AUTO_ZERO_SPEED)
         finally:
             with self._xy_lock:
@@ -1483,9 +1481,9 @@ class PearlStageGUI(ctk.CTk):
 
     def update_positions(self):
         try:
-            x_mm = self._pos_pulse["X"] * self.PULSE_MM if self.conn["X"] else 0.0
-            y_motor = self._pos_pulse["Y"] * self.PULSE_MM if self.conn["Y"] else 0.0
-            y_plot = self._motor_to_plot_y(y_motor)
+            x_motor = self._pos_pulse["X"] * self.pulse_mm["X"] if self.conn["X"] else 0.0
+            y_motor = self._pos_pulse["Y"] * self.pulse_mm["Y"] if self.conn["Y"] else 0.0
+            x_plot, y_plot = self._sign("X") * x_motor, self._sign("Y") * y_motor
             if self._range_dirty:
                 self._range_dirty = False
                 self._setup_axes()
@@ -1493,14 +1491,14 @@ class PearlStageGUI(ctk.CTk):
             name = self.unit.get()
             # Only touch widgets whose text changed: redrawing every 100 ms
             # while idle cost about half a CPU core.
-            for ax, v in (("X", x_mm), ("Y", y_plot)):
+            for ax, v in (("X", x_plot), ("Y", y_plot)):
                 self._set_var(self.pos_var[ax], f"{fmt.format(v * u + 0.0)} {name}{'' if self._xy_known[ax] else ' ?'}" if self.conn[ax] else
                               ("not connected" if self.active[ax] else "N/A"))
             for ax in ZR_AXES:
                 self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f} {ZR_UNIT[ax]}" if self.conn[ax] else
                               ("not connected" if self.active[ax] else "off"))
                 self._fill_motion(ax)
-            px, py = self._clamp_plot(x_mm, y_plot)
+            px, py = self._clamp_plot(x_plot, y_plot)
             drawn = (px * u, py * u)
             if drawn != getattr(self, "_drawn_point", None):
                 self._drawn_point = drawn
@@ -1508,7 +1506,7 @@ class PearlStageGUI(ctk.CTk):
                 self.canvas.draw_idle()
             if self.status_var.get() != self._status_msg:
                 self.status_var.set(self._status_msg)
-            self._publish_state(x_mm, y_motor)
+            self._publish_state(x_motor, y_motor)
             lines = []
             while not self._log_lines.empty():
                 lines.append(self._log_lines.get_nowait())

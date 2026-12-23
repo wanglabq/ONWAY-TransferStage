@@ -71,6 +71,7 @@ First time on a stage:
 3. Check the readouts and a small step on each axis before a transfer.
 
 Controls:
+- **X Mirror / Y Mirror:** reverse that axis in the readout, the plot and the arrows. Remembered in `config.ini`. The status API and MQTT keep the motor's own sign.
 - **X/Y:** click the arrows to step by the Step box, or hold them (with "Jog" ticked) to move until release. Double-click the plot to go there. The speed slider covers the calibrated range (0.155–1.25 mm/s). The big red button stops every axis, Z and R included.
 - **Z/R:** Abs + Go, Rel + `+`/`−` (click = step, hold = move), Speed/Accel (Enter or Set, then confirm), Home (go to 0), Stop, Defaults (the `[ZR]` speeds).
 - **Keyboard Z (global, works while the microscope software has focus):** the same keys as the old program. Click `?` in the window for the list (Ctrl+Up/Down, Ctrl+. / Ctrl+, , Alt+NumLock combinations).
@@ -98,6 +99,12 @@ All tests should pass. They use simulated controllers and a stand-in for MCC4DLL
 | `target is outside the travel limits` | The move would pass the limits; it was not sent. |
 | `[MQTT] stopped: another program is connected with client id ...` | Another program (usually the old MotionControl) uses the same MQTT client id; the broker allows one. Close it and restart this program. On a non-Pearl PC set `[MQTT] enabled = false`. |
 | Status API not started | Port 5000 is in use (old program running?) or set `[Status] api_port`. |
+
+## Distance scale
+
+The SRC-101A counts drive steps, not distance, and the distance per count depends on the load. `pulse_mm_x` and `pulse_mm_y` in `config.ini` (`[Motion]`) give the mm per count at speed level 24 for each axis. If the stage moves less or more than the window shows, multiply the axis' value by real distance / shown distance and restart the program. The travel limits and the saved position are in counts, so they stay valid.
+
+With the actuators mounted on Pearl (2026-12-22) Auto Zero counted 1,936,800 (X) and 1,965,600 (Y) over the 17.5 mm rated travel: 0.0000090355 and 0.0000089031 mm per count, against 0.00001 on the bench.
 
 ## Speed calibration
 
