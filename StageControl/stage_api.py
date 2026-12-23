@@ -122,9 +122,6 @@ class StageApi:
     def positions(self) -> dict:
         return self.call("positions", timeout=3)
 
-    def status(self, axis: str) -> dict:
-        return self.call("status", timeout=3, axis=axis)
-
     def move_to(self, axis: str, mm: float):
         return self.call("moveTo", axis=axis, mm=mm)
 
@@ -163,15 +160,8 @@ class StageApi:
     def set_motion(self, axis: str, speed: float = None, accel: float = None) -> dict:
         return self.call("setMotion", axis=axis, speed=speed, accel=accel)
 
-    def set_zero(self, axis: str, value: float = 0.0):
-        """The current position reads `value` units from now on (no motion)."""
-        return self.call("setZero", axis=axis, value=value)
-
     def configure(self, axis: str, limits):
         return self.call("configure", axis=axis, limits=list(limits) if limits else None)
-
-    def reconnect(self, axis: str):
-        return self.call("reconnect", timeout=10, axis=axis)
 
     def close(self):
         try:

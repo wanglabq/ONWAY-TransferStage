@@ -234,7 +234,9 @@ class RecorderWindow(tk.Tk):
 
     def _started(self, rec):
         self.rec, self._drawn, self.message = rec, 0, ""
-        self._write_box("", clear=True)
+        self.box.configure(state="normal")
+        self.box.delete("1.0", "end")
+        self.box.configure(state="disabled")
         self._keep_awake(True)
 
     def _stop(self, then=None):
@@ -285,22 +287,6 @@ class RecorderWindow(tk.Tk):
         self.destroy()
 
     # ---- display ----
-    def _write_box(self, text, clear=False):
-        self.box.configure(state="normal")
-        if clear:
-            self.box.delete("1.0", "end")
-        if text:
-            self.box.insert("end", text)
-            self.box.see("end")
-        self.box.configure(state="disabled")
-
-    @staticmethod
-    def _set(label, **values):
-        """Only what changed: redrawing costs processor time that the live view needs."""
-        values = {k: v for k, v in values.items() if str(label.cget(k)) != str(v)}
-        if values:
-            label.configure(**values)
-
     def _refresh(self):
         while not self._results.empty():
             done, result, error = self._results.get()
@@ -312,46 +298,46 @@ class RecorderWindow(tk.Tk):
         if self.closed:
             return
         active, rec = self.recorder.active, self.rec
-        self._set(self.main_btn, text="Stop" if active else "Start", fg="red" if active else ui.UI_FG,
+        ui.show(self.main_btn, text="Stop" if active else "Start", fg="red" if active else ui.UI_FG,
                   activeforeground="red" if active else ui.ACTIVE_FG, activebackground=ui.UI_BG if active else ui.ACTIVE_BG,
                   state="disabled" if self.busy else "normal")
         for w in self.locked:
-            self._set(w, state="disabled" if active or self.busy else "normal")
+            ui.show(w, state="disabled" if active or self.busy else "normal")
         if self.busy:
-            self._set(self.clock, text=self.busy, fg=T["text_dim"])
+            ui.show(self.clock, text=self.busy, fg=T["text_dim"])
         elif active:
             s = int(active.elapsed())
-            self._set(self.clock, text=f"\u25cf REC  {s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}", fg=T["accent2"])
+            ui.show(self.clock, text=f"\u25cf REC  {s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}", fg=T["accent2"])
         else:
-            self._set(self.clock, text="Not recording", fg=T["text_dim"])
+            ui.show(self.clock, text="Not recording", fg=T["text_dim"])
 
         def num(values, key, fmt):
             v = values.get(key)
             return "--" if v is None else fmt.format(v)
         for source, (dot, text, now) in self.source_labels.items():
             v = source.values
-            self._set(dot, fg={True: T["accent3"], None: "#ED6C02", False: T["accent2"]}[source.ok])
-            self._set(text, text=source.text)
+            ui.show(dot, fg={True: T["accent3"], None: "#ED6C02", False: T["accent2"]}[source.ok])
+            ui.show(text, text=source.text)
             if source is self.recorder.stage and v:
-                self._set(now, text=f"X {num(v, 'x_mm', '{:.4f}')}  Y {num(v, 'y_mm', '{:.4f}')}  "
+                ui.show(now, text=f"X {num(v, 'x_mm', '{:.4f}')}  Y {num(v, 'y_mm', '{:.4f}')}  "
                                     f"Z {num(v, 'z_mm', '{:.4f}')} mm  R {num(v, 'r_deg', '{:.3f}')}\u00b0")
             elif source is self.recorder.temperature and v:
-                self._set(now, text=f"{num(v, 'temperature_c', '{:.1f}')} \u00b0C, set {num(v, 'setpoint_c', '{:.1f}')} \u00b0C")
+                ui.show(now, text=f"{num(v, 'temperature_c', '{:.1f}')} \u00b0C, set {num(v, 'setpoint_c', '{:.1f}')} \u00b0C")
             else:
-                self._set(now, text="")
+                ui.show(now, text="")
         if rec:
             per_hour = rec.bytes / rec.pictures.rows * 3600 / rec.every if rec.pictures.rows else 0
-            self._set(self.totals, text=f"{rec.pictures.rows} pictures   {rec.input_count} inputs   {size_text(rec.bytes)}"
+            ui.show(self.totals, text=f"{rec.pictures.rows} pictures   {rec.input_count} inputs   {size_text(rec.bytes)}"
                       + (f"   (about {size_text(per_hour)} per hour)" if per_hour else "")
                       + (f"   {rec.missed} pictures missed" if rec.missed else ""))
             count = rec.line_count
             if count > self._drawn:
-                self._write_box("\n".join(list(rec.lines)[-(count - self._drawn):]) + "\n")
+                ui.add_lines(self.box, "\n".join(list(rec.lines)[-(count - self._drawn):]))
                 self._drawn = count
         else:
-            self._set(self.totals, text="Choose where to save, then press Start.")
+            ui.show(self.totals, text="Choose where to save, then press Start.")
         problem = active.problem if active else ""
-        self._set(self.status, text=problem or self.message or (f"Saving to {active.folder}" if active else ""),
+        ui.show(self.status, text=problem or self.message or (f"Saving to {active.folder}" if active else ""),
                   fg=T["accent2"] if problem else T["text_dim"])
         self.after(250, self._refresh)
 

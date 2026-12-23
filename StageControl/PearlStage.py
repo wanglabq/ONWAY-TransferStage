@@ -26,6 +26,8 @@ See INSTALL.md in the repository root.
 """
 import os, math, time, json, csv, queue, threading, configparser
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlsplit
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import ui_theme as ui
@@ -36,10 +38,6 @@ try:  # optional extras: the stage works without them
     import keyboard
 except Exception:  # pragma: no cover
     keyboard = None
-try:
-    from flask import Flask, abort, jsonify, request
-except Exception:  # pragma: no cover
-    Flask = None
 try:
     import paho.mqtt.client as mqtt
 except Exception:  # pragma: no cover
@@ -55,6 +53,8 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 # Press-and-hold on an arrow: move toward the travel limit until release.
 HOLD_PULSES = 10**9          # the API clips a hold to the limit
 TAP_MS = 400                 # shorter press = one step, longer = hold
+STEP_GAP_MS = 200            # Z/R steps made faster than this are sent as one move
+KEY_LATE_S = 0.5             # keys pressed while the window was held up are dropped
 DEFAULT_PLOT_RANGE_MM = 8.75  # before Auto Zero: half the SGDC10-13's 17.5 mm travel
 # 10 nm per count at speed level 24 (SGDC10-13, 0.5 mm lead; measured on Pearl's X/Y stage).
 DEFAULT_PULSE_MM = 0.00001
@@ -102,10 +102,6 @@ def _parse_pair(text, cast=int):
         return None
 
 
-def _jog_slow(value, default):
-    return value if value and value > 0 else default
-
-
 def _positive(value):
     return value if value is not None and math.isfinite(value) and value > 0 else None
 
@@ -134,21 +130,18 @@ def load_config(path: str) -> dict:
         except Exception:
             return default
 
-    plot_range_mm = get("Motion", "plot_range_mm", None, float)
-    if plot_range_mm is not None and not (math.isfinite(plot_range_mm) and plot_range_mm > 0):
-        plot_range_mm = None
     use_axes = 1 if get("Axes", "use_axes", 2, int) == 1 else 2
     single = "Y" if get("Axes", "single_axis", "X").strip().upper() == "Y" else "X"
 
     zr = {}
-    for ax, lo_hi, speed, accel, jog in (("Z", "0,17", 0.1, 0.5, "0.5,0.1"), ("R", "-360,360", 0.5, 0.5, "1.0,0.2")):
+    for ax, lo_hi, speed, accel, jog in (("Z", "0,17", 0.1, 0.5, 0.1), ("R", "-360,360", 0.5, 0.5, 0.2)):
         k = ax.lower()
         zr[ax] = dict(
             index=get("ZR", f"{k}_index", 1 if ax == "Z" else 0, int),
             limits=_parse_pair(get("ZR", f"{k}_limits", lo_hi), float) or _parse_pair(lo_hi, float),
             speed=get("ZR", f"{k}_speed", speed, float),
             accel=get("ZR", f"{k}_accel", accel, float),
-            jog_slow=_jog_slow(get("ZR", f"{k}_jog_slow", None, float), float(jog.split(",")[1])),
+            jog_slow=_positive(get("ZR", f"{k}_jog_slow", None, float)) or jog,
         )
     return dict(
         use_axes=use_axes, single_axis=single,
@@ -157,7 +150,7 @@ def load_config(path: str) -> dict:
         pulse_mm={ax: _positive(get("Motion", f"pulse_mm_{ax.lower()}", None, float))
                   or _positive(get("Motion", "pulse_mm", None, float)) or DEFAULT_PULSE_MM for ax in ("X", "Y")},
         speed_mm_s=get("Motion", "speed_mm_s", None, float),
-        plot_range_mm=plot_range_mm,
+        plot_range_mm=_positive(get("Motion", "plot_range_mm", None, float)),
         limit_margin_mm=max(0.0, get("Motion", "limit_margin_mm", DEFAULT_LIMIT_MARGIN_MM, float)),
         minus_end_pulses_x=get("Motion", "minus_end_pulses_x", None, int),
         minus_end_pulses_y=get("Motion", "minus_end_pulses_y", None, int),
@@ -226,25 +219,17 @@ def load_speed_calibration(path: str):
         return None
 
 
-def load_xy_position(path: str) -> dict:
-    """{"X": {"port", "raw", "pos", "level"}, "Y": ...}; {} if missing or unreadable."""
+def load_xy_position(path: str):
+    """(saved, last), both {} if missing or unreadable. saved: {"X": {"port", "raw", "pos",
+    "level"}, ...}, confirmed. last: where X/Y were, confirmed or not: {"X": {"port", "pos"}, ...}."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return {ax: data[ax] for ax in ("X", "Y") if isinstance(data.get(ax), dict)}
+        saved = {ax: data[ax] for ax in ("X", "Y") if isinstance(data.get(ax), dict)}
+        last = {ax: {"port": e["port"], "pos": float(e["pos"])} for ax, e in {**data.get("last", {}), **saved}.items()}
+        return saved, {ax: e for ax, e in last.items() if math.isfinite(e["pos"])}
     except Exception:
-        return {}
-
-
-def load_last_xy(path: str) -> dict:
-    """Where X/Y were last, confirmed or not: {"X": {"port", "pos"}, ...}."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        found = {**(data.get("last") or {}), **{ax: data[ax] for ax in ("X", "Y") if ax in data}}
-        return {ax: {"port": e["port"], "pos": float(e["pos"])} for ax, e in found.items() if math.isfinite(float(e["pos"]))}
-    except Exception:
-        return {}
+        return {}, {}
 
 
 def save_xy_position(path: str, data: dict) -> None:
@@ -402,16 +387,16 @@ class PearlStageGUI(tk.Tk):
         self._status_msg = ""
         self._log_lines = queue.Queue()
         self._run = f"{time.time():.3f}"         # tells the recorder about a restart
-        self._inputs, self._input_n = deque(maxlen=5000), 0
+        self._inputs, self._input_n = deque(maxlen=1000), 0
         self._input_lock = threading.Lock()
         self._pos_pulse = {"X": 0, "Y": 0, "Z": 0, "R": 0}
         self._busy = {"X": False, "Y": False, "Z": False, "R": False}
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
+        self._zr_steps, self._zr_wait = {}, set()   # steps not sent yet; axes that sent one just now
         self.conn = {"X": False, "Y": False, "Z": False, "R": False}
         self._xy_lock = threading.Lock()
-        self._xy_saved = load_xy_position(XY_POSITION_PATH)
-        self._xy_last = load_last_xy(XY_POSITION_PATH)   # shown when the position is not confirmed
+        self._xy_saved, self._xy_last = load_xy_position(XY_POSITION_PATH)   # last: shown when not confirmed
         self._xy_save_failed = False
         self._xy_known = {"X": False, "Y": False}   # the API vouches for the position
         self._xy_lost = set()                       # position not confirmed since the last run
@@ -419,7 +404,8 @@ class PearlStageGUI(tk.Tk):
         self._xy_zeroing = set()
         self._xy_restored = set()                   # first read since the start done
         self.api_state = {}
-        self.mqtt = None
+        self.mqtt, self._mqtt_t = None, 0.0
+        self._key_jog, self._jog_restore = False, {}
 
         # ---- Window ----
         self.title(self.cfg["title"])
@@ -556,6 +542,7 @@ class PearlStageGUI(tk.Tk):
             if axis in ("X", "Y"):
                 self._resend_speed.add(axis)
             self._set_status(f"{axis}: reconnected. Check the position before moving.")
+            self.log(f"[API] {axis} reconnected")
         elif ev == "positionLost" and axis in ("X", "Y"):
             self._xy_position_lost(axis)
         elif ev == "step":
@@ -733,16 +720,10 @@ class PearlStageGUI(tk.Tk):
     def _apply_lock_state(self):
         locked = self._is_locked()
         if locked:
-            try:
-                self.stop_all()
-            except Exception:
-                pass
+            self.stop_all()
         ui.paint_lock(self.lock_btn, locked)
         for w in self._lock_controls:
-            try:
-                w.configure(state="disabled" if locked else "normal")
-            except Exception:
-                pass
+            w.configure(state="disabled" if locked else "normal")
 
     # ------------------------------------------------------------------
     # XY mapping (as SRC_Controller.py)
@@ -1450,10 +1431,8 @@ class PearlStageGUI(tk.Tk):
 
     def stop_all(self):
         """Big Stop: every axis, X Y Z R; also aborts Auto Zero."""
-        try:
-            self._goto_stop.set()
-        except Exception:
-            pass
+        self._goto_stop.set()
+        self._zr_steps.clear()
         if self.api and any(self.conn.values()):
             try:
                 self.api.stop()
@@ -1481,9 +1460,10 @@ class PearlStageGUI(tk.Tk):
             self.log(f"[{tag}] {ax} target capped to {lo:g} to {hi:g} {ZR_UNIT[ax]}")
         try:
             self.api.move_to(ax.lower(), round(clamped * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
-            self._zr_gui_move[ax] = True
+            self._zr_gui_move[ax] = tag != "STEP"   # keys wait for it, but not for their own steps
             self.log(f"[{tag}] {ax} -> {clamped:.4f} {ZR_UNIT[ax]}")
         except StageError as e:
+            self._zr_steps.pop(ax, None)
             self._report(f"{tag} {ax}", e)
 
     def _zr_rel(self, ax, sgn: int):
@@ -1493,7 +1473,22 @@ class PearlStageGUI(tk.Tk):
         if not step or step < 0:
             return self._set_status(f"{ax}: Relative must be a number above 0.")
         self._note(ax, "step", f"{ax} step {step * sgn:+g} {ZR_UNIT[ax]}", step * sgn, ZR_UNIT[ax])
-        self._zr_move_to(ax, self._zr_pos(ax) + step * sgn, "REL")
+        self._zr_step(ax, step * sgn, "REL")
+
+    def _zr_step(self, ax, step: float, tag: str):
+        """The first step goes at once. Quick ones after it are added up: the MCC-4
+        stopped answering after many moves in a short time."""
+        self._zr_steps[ax] = self._zr_steps.get(ax, 0.0) + step
+        if ax not in self._zr_wait:
+            self._zr_send_steps(ax, tag)
+
+    def _zr_send_steps(self, ax, tag):
+        self._zr_wait.discard(ax)
+        step = self._zr_steps.pop(ax, 0.0)
+        if step and self._zr_ok(ax):
+            self._zr_wait.add(ax)
+            self._zr_move_to(ax, self._zr_pos(ax) + step, tag)
+            self.after(STEP_GAP_MS, self._zr_send_steps, ax, tag)
 
     def _zr_home(self, ax):
         if self._zr_ok(ax) and messagebox.askyesno("Confirm move", f"Move {ax} to 0 {ZR_UNIT[ax]}?") and self._zr_ok(ax):
@@ -1522,6 +1517,7 @@ class PearlStageGUI(tk.Tk):
         self._zr_stop(ax)
 
     def _zr_stop(self, ax):
+        self._zr_steps.pop(ax, None)
         if not self.conn[ax]:
             return
         try:
@@ -1579,14 +1575,13 @@ class PearlStageGUI(tk.Tk):
         if keyboard is not None and self.cfg["keyboard"]:
             self._keys = queue.Queue()
             self._held = {}
-            self._key_jog = False
             try:
-                keyboard.hook(lambda ev: self._keys.put((ev.event_type, ev.name, keyboard.is_pressed("shift"),
+                keyboard.hook(lambda ev: self._keys.put((time.monotonic(), ev.event_type, ev.name, keyboard.is_pressed("shift"),
                                                          keyboard.is_pressed("ctrl"), keyboard.is_pressed("alt"))))
                 self.after(20, self._drain_keys)
             except Exception as e:
                 self.log(f"[KEYS] keyboard hook failed: {e}")
-        if self.cfg["api_enabled"] and Flask is not None:
+        if self.cfg["api_enabled"]:
             threading.Thread(target=self._run_status_api, daemon=True).start()
         settings = load_mqtt_settings(CONFIG_PATH, self.cfg["mqtt_config"])
         if settings and mqtt is not None and settings["host"]:
@@ -1596,29 +1591,50 @@ class PearlStageGUI(tk.Tk):
                 self.log(f"[MQTT] {e}")
 
     def _run_status_api(self):
-        app = Flask("pearl_stage")
+        gui = self
 
-        @app.route("/api/status")
-        def status():
-            return jsonify(self.api_state)
+        class Handler(BaseHTTPRequestHandler):
+            timeout = 10
 
-        @app.route("/api/inputs")
-        def inputs():
-            if request.remote_addr != "127.0.0.1":
-                abort(403)
-            return jsonify(self._inputs_since(request.args.get("run", ""), request.args.get("after", 0, int)))
+            def do_GET(self):
+                url = urlsplit(self.path)
+                if url.path == "/api/status":
+                    data = gui.api_state
+                elif url.path != "/api/inputs":
+                    return self.send_error(404)
+                elif self.client_address[0] != "127.0.0.1":
+                    return self.send_error(403)
+                else:
+                    args = dict(parse_qsl(url.query))
+                    after = args.get("after", "")
+                    data = gui._inputs_since(args.get("run", ""), int(after) if after.isdecimal() else 0)
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            allow_reuse_address = False   # on Windows two programs could share the port
+
+            def handle_error(self, *args):   # the reader left
+                pass
 
         try:
-            import logging
-            logging.getLogger("werkzeug").setLevel(logging.ERROR)
-            app.run("0.0.0.0", self.cfg["api_port"], debug=False, use_reloader=False)
-        except Exception as e:
+            Server(("0.0.0.0", self.cfg["api_port"]), Handler).serve_forever()
+        except OSError as e:
             self.log(f"[API] status API not started: {e}")
 
     def _drain_keys(self):
         try:
             while True:
-                self._on_key(*self._keys.get_nowait())
+                t, kind, *key = self._keys.get_nowait()
+                if kind == "up" or time.monotonic() - t < KEY_LATE_S:
+                    self._on_key(kind, *key)
         except queue.Empty:
             pass
         if not self._closing.is_set():
@@ -1664,25 +1680,21 @@ class PearlStageGUI(tk.Tk):
             self._key_jog_start(1 if info["step"] > 0 else -1, abs(info["step"]), 0.5)
 
     def _key_step(self, step):
-        target = self._zr_clamp("Z", self._zr_pos("Z") + step)
-        if abs(target - self._zr_pos("Z")) < 1e-7:
+        if abs(self._zr_clamp("Z", self._zr_pos("Z") + step) - self._zr_pos("Z")) < 1e-7:
             return
         self._note("Z", "step", f"Z step {step:+g} mm (keyboard)", step, "mm")
-        try:
-            self.api.move_to("z", round(target * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
-            self.log(f"[STEP] Z {'UP' if step > 0 else 'DOWN'} {abs(step):.3f} mm")
-        except StageError as e:
-            self._report("Step Z", e)
+        self._zr_step("Z", step, "STEP")
 
     def _key_jog_start(self, direction, speed, accel):
         """Hold-to-move at a jog speed; the axis' own speed is restored on release."""
         self._note("Z", "hold", f"Z hold {'+' if direction > 0 else '-'} at {speed:.3f} mm/s (keyboard)",
                    direction * speed, "mm/s")
+        self._key_jog = True   # before the calls: letting go must send Stop even if one gets no answer
+        self._zr_steps.pop("Z", None)
         try:
             self._jog_restore = dict(self._motion.get("Z") or {})
             self.api.set_motion("z", speed, accel)
             self.api.hold("z", direction, HOLD_PULSES)
-            self._key_jog = True
             self.log(f"[VEL] Jog Z {'+' if direction > 0 else '-'} at {speed} mm/s")
         except StageError as e:
             self._report("Jog Z", e)
@@ -1693,7 +1705,7 @@ class PearlStageGUI(tk.Tk):
         self._key_jog = False
         self._note("Z", "release", "Z released (keyboard, stops)")
         self._zr_stop("Z")
-        r = getattr(self, "_jog_restore", {})
+        r = self._jog_restore
         if r.get("speed") and r.get("accel"):
             try:
                 self.api.set_motion("z", r["speed"], r["accel"])
@@ -1744,7 +1756,7 @@ class PearlStageGUI(tk.Tk):
         changed = state != self.api_state
         self.api_state = state
         now = time.monotonic()
-        if self.mqtt and changed and now - getattr(self, "_mqtt_t", 0) >= 0.2:
+        if self.mqtt and changed and now - self._mqtt_t >= 0.2:
             self._mqtt_t = now
             self.mqtt.publish(state)
 
@@ -1752,16 +1764,6 @@ class PearlStageGUI(tk.Tk):
     def _set_var(var, text):
         if var.get() != text:
             var.set(text)
-
-    @staticmethod
-    def _set_color(widget, color):
-        if widget.cget("fg") != color:
-            widget.configure(fg=color)
-
-    @staticmethod
-    def _set_text(label, text):
-        if label.cget("text") != text:
-            label.configure(text=text)
 
     def update_positions(self):
         try:
@@ -1780,7 +1782,7 @@ class PearlStageGUI(tk.Tk):
                     known = self._xy_known[ax] or not self.conn[ax]
                     self._set_var(self.pos_var[ax], fmt.format(v * u + 0.0) + ("" if known else " ?") if self.conn[ax]
                                   else ("offline" if self.active[ax] else "N/A"))
-                    self._set_color(self.entries[ax, "pos"], T["text"] if known else T["accent2"])
+                    ui.show(self.entries[ax, "pos"], fg=T["text"] if known else T["accent2"])
             for ax in ZR_AXES:
                 if self.entries[ax, "pos"] is not typing:
                     self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f}" if self.conn[ax] else
@@ -1797,18 +1799,15 @@ class PearlStageGUI(tk.Tk):
                 self.status_var.set(self._status_msg)
             unknown = any(self.conn[ax] and not self._xy_known[ax] for ax in ("X", "Y"))
             attention = not self._contact or unknown and not self._auto_zeroing.is_set()
-            self._set_color(self.status_label, T["accent2"] if attention else T["text_dim"])
-            self._set_text(self.live_label, "Live" if self._contact else "Offline")
-            self._set_color(self.live_label, T["accent3"] if self._contact else T["accent2"])
+            ui.show(self.status_label, fg=T["accent2"] if attention else T["text_dim"])
+            ui.show(self.live_label, text="Live" if self._contact else "Offline",
+                    fg=T["accent3"] if self._contact else T["accent2"])
             self._publish_state(x_motor, y_motor)
             lines = []
             while not self._log_lines.empty():
                 lines.append(self._log_lines.get_nowait())
             if lines:
-                self.log_box.configure(state="normal")
-                self.log_box.insert("end", "\n".join(lines) + "\n")
-                self.log_box.see("end")
-                self.log_box.configure(state="disabled")
+                ui.add_lines(self.log_box, "\n".join(lines))
         except Exception:
             pass
         self.after(100, self.update_positions)

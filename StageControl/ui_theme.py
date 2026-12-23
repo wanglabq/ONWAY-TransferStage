@@ -99,6 +99,22 @@ def toggle(parent, text, var, command=None, width=8):
     return b
 
 
+def show(widget, **values):
+    """Set only what changed: redrawing costs processor time that the live view needs."""
+    values = {k: v for k, v in values.items() if str(widget.cget(k)) != str(v)}
+    if values:
+        widget.configure(**values)
+
+
+def add_lines(box, text, keep=1000):
+    """Add to a read-only Text and drop the oldest lines, or it grows all day."""
+    box.configure(state="normal")
+    box.insert("end", text + "\n")
+    box.delete("1.0", f"end-{keep + 1}l")
+    box.see("end")
+    box.configure(state="disabled")
+
+
 def popup(root, title, text):
     """Help window. Not modal: Stop stays reachable."""
     win = tk.Toplevel(root, bg=T["bg"])

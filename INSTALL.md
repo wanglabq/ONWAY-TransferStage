@@ -98,6 +98,7 @@ All tests should pass. They use simulated controllers and a stand-in for MCC4DLL
 | `Could not open X: ...` / no reply | Wrong COM port or the controller is off. Power-cycle the SRC-101A and replug its USB cable. A flashing STOP LED needs a power cycle. |
 | `no travel limits yet - run Auto Zero first` | New PC or limits cleared: run Auto Zero. |
 | `X, Y: last recorded position, not confirmed` | The controller's counter or speed no longer matches what was saved (switched off, moved with its own keys, program killed during a move), or this is the first start with this version. Clear the stage and run Auto Zero. If it comes back at every start, the API clone is older than this program: update it. |
+| `MCC-4 did not answer ... reconnecting`, `Z: reconnected` | The Z/R controller stopped answering, which can happen after many quick moves. The program reconnects by itself in a few seconds, stops Z and R, and drops moves asked for meanwhile. **Until it says reconnected, Z may still be moving and Stop cannot reach it.** Check the height before going on. |
 | `target is outside the travel limits` | The move would pass the limits; it was not sent. |
 | `[MQTT] stopped: another program is connected with client id ...` | Another program (usually the old MotionControl) uses the same MQTT client id; the broker allows one. Close it and restart this program. On a non-Pearl PC set `[MQTT] enabled = false`. |
 | Status API not started | Port 5000 is in use (old program running?) or set `[Status] api_port`. |
