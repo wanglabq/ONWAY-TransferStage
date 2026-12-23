@@ -1,5 +1,6 @@
 # Machine-specific settings and local environments
 StageControl/config.ini
+StageControl/xy_position.json*
 StageControl/logs/
 .venv/
 __pycache__/

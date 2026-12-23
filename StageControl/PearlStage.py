@@ -64,6 +64,11 @@ POLL_INTERVAL_S = 0.1
 MOVE_SPEED = 24
 AUTO_ZERO_SPEED = MOVE_SPEED
 SPEED_CAL_FILE = "speed_calibration.json"
+# The controllers keep only their raw counter, so the position tracked across
+# speed levels is saved here whenever X/Y are idle and handed back to the API at
+# the next start. The API checks it against the controllers; if they were moved
+# or switched off meanwhile, X/Y moves are refused until Auto Zero.
+XY_POSITION_PATH = os.path.join(BASE_DIR, "xy_position.json")
 # After Auto Zero, moves stay this far inside the measured stroke ends. 0.3 mm
 # covers the end-stop overcount Auto Zero leaves (25-170 um) and the ~1-2 %
 # open-loop error of long moves. Touching an end shifts the coordinate.
@@ -203,6 +208,23 @@ def load_speed_calibration(path: str):
         return axes
     except FileNotFoundError:
         return None
+
+
+def load_xy_position(path: str) -> dict:
+    """{"X": {"port", "raw", "pos", "level"}, "Y": ...}; {} if missing or unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {ax: data[ax] for ax in ("X", "Y") if isinstance(data.get(ax), dict)}
+    except Exception:
+        return {}
+
+
+def save_xy_position(path: str, data: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 
 
 def save_config_value(path: str, section: str, key: str, value: str) -> None:
@@ -355,6 +377,12 @@ class PearlStageGUI(ctk.CTk):
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
         self.conn = {"X": False, "Y": False, "Z": False, "R": False}
+        self._xy_lock = threading.Lock()
+        self._xy_saved = load_xy_position(XY_POSITION_PATH)
+        self._xy_save_failed = False
+        self._xy_known = {"X": False, "Y": False}   # the API vouches for the position
+        self._xy_lost = set()                       # Auto Zero needed before moving
+        self._xy_zeroing = set()
         self.api_state = {}
         self.mqtt = None
 
@@ -425,6 +453,9 @@ class PearlStageGUI(ctk.CTk):
                 if self.levels and k in self.levels:
                     spec[k]["levels"] = {str(l): e for l, e in self.levels[k].items()}
                 port = self.cfg[f"port_{k}"]
+                saved = self._xy_saved.get(ax)
+                spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
+                                     if saved and saved.get("port") == port else None)
                 if port.upper() == "SIM":
                     spec[k]["simulate"] = {"busyPolls": 3}
                 else:
@@ -454,12 +485,21 @@ class PearlStageGUI(ctk.CTk):
                 self.conn[ax] = bool(info.get("ok"))
                 if not info.get("ok"):
                     problems.append(f"{'Z/R' if ax in ZR_AXES else ax}: {info.get('error')}")
+        for ax in ("X", "Y"):
+            # An API without `resume` would take the raw counter as the position.
+            if self.conn[ax] and "positionKnown" not in opened[ax.lower()]:
+                try:
+                    api.configure(ax.lower(), None)
+                except StageError as e:
+                    self.conn[ax] = False
+                    problems.append(f"{ax}: {e}")
+                self._xy_position_lost(ax)
         missing = [ax for ax in ("X", "Y") if self.conn[ax] and not self.cfg[f"limits_{ax.lower()}"]]
         if opened.get("warning"):
             self._set_status(opened["warning"])
         elif problems:
             self._set_status("Could not open " + "; ".join(dict.fromkeys(problems)))
-        elif missing:
+        elif missing and not self._xy_lost:
             self._set_status(f"No travel limits for {', '.join(missing)} yet: run Auto Zero before moving.")
         self.log("Opened: " + ", ".join(f"{ax} {'ok' if self.conn[ax] else 'off'}" for ax in ("X", "Y", "Z", "R")
                                         if self.active[ax]))
@@ -475,11 +515,71 @@ class PearlStageGUI(ctk.CTk):
             if axis in ("X", "Y"):
                 self._resend_speed.add(axis)
             self._set_status(f"{axis}: reconnected. Check the position before moving.")
+        elif ev == "positionLost" and axis in ("X", "Y"):
+            self._xy_position_lost(axis)
         elif ev == "step":
             steps = {"speed": "setting speed", "origin": "returning to origin",
                      "minus end": "measuring the - end (first run only)", "plus end": "moving to the + end",
                      "center": "moving to the middle", "zero": "setting 0"}
             self._set_status(f"Auto zero: {axis} {steps.get(msg['step'], msg['step'])}...")
+
+    # ---- X/Y position across restarts ----
+    def _xy_position_lost(self, ax):
+        self._xy_known[ax] = False
+        self._xy_lost.add(ax)
+        self._forget_xy(ax)
+        self._set_status(f"{', '.join(sorted(self._xy_lost))}: position not known since the last run. "
+                         "Run Auto Zero before moving.")
+        self.log(f"[POSITION] {ax} not known: Auto Zero needed")
+
+    def _write_xy(self):
+        """Call with _xy_lock held."""
+        try:
+            save_xy_position(XY_POSITION_PATH, self._xy_saved)
+            self._xy_save_failed = False
+            return True
+        except OSError as e:
+            if not self._xy_save_failed:
+                self.log(f"[POSITION] could not save X/Y: {e}")
+            self._xy_save_failed = True
+            return False
+
+    def _forget_xy(self, ax):
+        with self._xy_lock:
+            if self._xy_saved.pop(ax, None) is not None and not self._write_xy():
+                # A stale entry must not be trusted later.
+                try:
+                    os.remove(XY_POSITION_PATH)
+                except OSError:
+                    pass
+
+    def _track_xy(self, ax, st):
+        """From each position read: remember the position whenever the axis is idle."""
+        tracking = st.get("tracking")
+        with self._xy_lock:
+            self._xy_known[ax] = bool(tracking)
+            if tracking:
+                self._xy_lost.discard(ax)
+            if not tracking or st.get("busy") or ax in self._xy_zeroing:
+                return
+            entry = {"port": self.cfg[f"port_{ax.lower()}"], **tracking}
+            old = self._xy_saved.get(ax)
+            if entry != old:
+                self._xy_saved[ax] = entry
+                if not self._write_xy():   # try again at the next read
+                    self._xy_saved[ax] = old or {}
+
+    def _save_xy_at_exit(self):
+        """After the stop: wait for X/Y to come to rest, then save where they are."""
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            xy = {n.upper(): st for n, st in self.api.positions().items() if n in ("x", "y")}
+            for ax, st in xy.items():
+                if "position" in st:
+                    self._track_xy(ax, st)
+            if not any(st.get("busy") for st in xy.values()):
+                return
+            time.sleep(0.05)
 
     def _report(self, what: str, e: Exception):
         text = str(e)
@@ -500,6 +600,10 @@ class PearlStageGUI(ctk.CTk):
         if self.api:
             try:
                 self.api.stop()
+            except StageError:
+                pass
+            try:
+                self._save_xy_at_exit()
             except StageError:
                 pass
             self.api.close()
@@ -1034,8 +1138,18 @@ class PearlStageGUI(ctk.CTk):
 
     def _auto_zero_axis(self, ax: str) -> str:
         key = f"minus_end_pulses_{ax.lower()}"
-        result = self.api.auto_zero(ax.lower(), minus_end_pulses=self.cfg.get(key),
-                                    margin=round(self.cfg["limit_margin_mm"] / self.PULSE_MM), level=AUTO_ZERO_SPEED)
+        # The counter restarts on the way: a position saved before must not be
+        # found again if the program dies meanwhile.
+        with self._xy_lock:
+            self._xy_zeroing.add(ax)
+        self._forget_xy(ax)
+        try:
+            result = self.api.auto_zero(ax.lower(), minus_end_pulses=self.cfg.get(key),
+                                        margin=round(self.cfg["limit_margin_mm"] / self.PULSE_MM),
+                                        level=AUTO_ZERO_SPEED)
+        finally:
+            with self._xy_lock:
+                self._xy_zeroing.discard(ax)
         if self.cfg.get(key) is None:
             self.cfg[key] = result["minus"]
             save_config_value(CONFIG_PATH, "Motion", key, str(result["minus"]))
@@ -1325,6 +1439,8 @@ class PearlStageGUI(ctk.CTk):
                         if "position" in st:
                             self._pos_pulse[ax] = st["position"]
                             self._busy[ax] = bool(st.get("busy"))
+                            if ax in ("X", "Y"):
+                                self._track_xy(ax, st)
                             if ax in ZR_AXES and not st.get("busy"):
                                 self._zr_gui_move[ax] = False
                     failures = 0
@@ -1367,7 +1483,7 @@ class PearlStageGUI(ctk.CTk):
             # Only touch widgets whose text changed: redrawing every 100 ms
             # while idle cost about half a CPU core.
             for ax, v in (("X", x_mm), ("Y", y_plot)):
-                self._set_var(self.pos_var[ax], f"{fmt.format(v * u + 0.0)} {name}" if self.conn[ax] else
+                self._set_var(self.pos_var[ax], f"{fmt.format(v * u + 0.0)} {name}{'' if self._xy_known[ax] else ' ?'}" if self.conn[ax] else
                               ("not connected" if self.active[ax] else "N/A"))
             for ax in ZR_AXES:
                 self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f} {ZR_UNIT[ax]}" if self.conn[ax] else
