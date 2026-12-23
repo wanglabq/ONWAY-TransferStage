@@ -71,9 +71,11 @@ First time on a stage:
 3. Check the readouts and a small step on each axis before a transfer.
 
 Controls:
-- **X Mirror / Y Mirror:** reverse that axis in the readout, the plot and the arrows. Remembered in `config.ini`. The status API and MQTT keep the motor's own sign.
-- **X/Y:** click the arrows to step by the Step box, or hold them (with "Jog" ticked) to move until release. Double-click the plot to go there. The speed slider covers the calibrated range (0.155–1.25 mm/s). The big red button stops every axis, Z and R included.
-- **Z/R:** Abs + Go, Rel + `+`/`−` (click = step, hold = move), Speed/Accel (Enter or Set, then confirm), Home (go to 0), Stop, Defaults (the `[ZR]` speeds).
+The window looks like the Transfer Star control panel (`ui_theme.py` holds the colours, fonts and button styles). Each card has a `?` with its help.
+- **Global:** Auto Zero, mm / µm, Hold to jog (off = every press is one step), Position Unlock / Lock (Lock stops everything and blocks moves), and Stop All, which stops every axis and always works.
+- **X / Y:** type a Position and press Enter to go there (it asks first), click `-` / `+` or the arrows to step by that axis' Relative value, or hold them to move until release. Double-click the plot to go there. X and Y share one speed: use the Speed boxes, or type a speed and press Enter; each axis shows the real speed of its closest controller level.
+- **Mirror X / Y:** reverse that axis in the position, the plot and the arrows. Remembered in `config.ini`. The status API and MQTT keep the motor's own sign.
+- **Z and R:** Position + Enter, Up / Down or `-` / `+` (click = step, hold = move), Speed and Acc (Enter, then confirm), Stop, Go to 0, Defaults (the `[ZR]` speeds).
 - **Keyboard Z (global, works while the microscope software has focus):** the same keys as the old program. Click `?` in the window for the list (Ctrl+Up/Down, Ctrl+. / Ctrl+, , Alt+NumLock combinations).
 - **Status API:** `http://<pc>:5000/api/status` returns `x/y/z/r_position` and `z/r_velocity`, `z/r_acceleration`. The same values go to MQTT.
 

@@ -17,18 +17,16 @@ Kept from the old MotionControl.py: Z limits 0-17 mm, global keyboard
 shortcuts for Z, the status API on port 5000 (/api/status), MQTT to Home
 Assistant, and the monthly CSV log.
 
+The window follows the Transfer Star control panel (ui_theme.py).
+
 See INSTALL.md in the repository root.
 """
 import os, math, time, json, csv, queue, threading, configparser
-from tkinter import messagebox
-import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import ui_theme as ui
+from ui_theme import T
 from stage_api import StageApi, StageError, find_node
-
-import matplotlib
-matplotlib.use("TkAgg")
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from PIL import Image
 
 try:  # optional extras: the stage works without them
     import keyboard
@@ -57,6 +55,8 @@ DEFAULT_PLOT_RANGE_MM = 8.75  # before Auto Zero: half the SGDC10-13's 17.5 mm t
 # 10 nm per count at speed level 24 (SGDC10-13, 0.5 mm lead; measured on Pearl's X/Y stage).
 DEFAULT_PULSE_MM = 0.00001
 UNITS = {"mm": (1.0, "{:+.4f}"), "\u00b5m": (1000.0, "{:+.2f}")}
+SPEED_BOXES = (0.15, 0.25, 0.50, 0.75, 1.00)   # X/Y mm/s; those the controllers can do are shown
+PLOT_PX, PLOT_MARGIN = 236, 14
 POLL_INTERVAL_S = 0.1
 # The SRC-101A has no position feedback; the distance per count depends on the
 # speed level. speed_calibration.json gives each level's scale and speed so the
@@ -358,7 +358,7 @@ class MqttPublisher:
             pass
 
 
-class PearlStageGUI(ctk.CTk):
+class PearlStageGUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.cfg = load_config(CONFIG_PATH)
@@ -372,13 +372,15 @@ class PearlStageGUI(ctk.CTk):
         self.speed_range = None
         self._applied = {}
         self.pulse_mm = self.cfg["pulse_mm"]        # {"X": mm per level-24 count, "Y": ...}
-        self.unit = ctk.StringVar(value=self.cfg["units"] if self.cfg["units"] in UNITS else "mm")
+        self.unit = tk.StringVar(value=self.cfg["units"] if self.cfg["units"] in UNITS else "mm")
         self.active = {
             "X": self.cfg["use_axes"] == 2 or self.cfg["single_axis"] == "X",
             "Y": self.cfg["use_axes"] == 2 or self.cfg["single_axis"] == "Y",
             "Z": self.cfg["zr_enabled"], "R": self.cfg["zr_enabled"],
         }
         self._range_dirty = False
+        self._auto_zeroing = threading.Event()
+        self._contact = False                  # positions are being read
         self.EXTENT = (-DEFAULT_PLOT_RANGE_MM, DEFAULT_PLOT_RANGE_MM) * 2
         self._status_msg = ""
         self._log_lines = queue.Queue()
@@ -399,30 +401,31 @@ class PearlStageGUI(ctk.CTk):
 
         # ---- Window ----
         self.title(self.cfg["title"])
-        self.geometry("1360x780")
-        self.minsize(1180, 680)
-        ctk.set_appearance_mode("light")
-        ctk.set_default_color_theme("blue")
+        self.geometry("1040x850")
+        self.minsize(1040, 850)
+        self.configure(bg=T["bg"])
         if self.cfg["icon"] and os.path.exists(self.cfg["icon"]):
             try:
                 self.iconbitmap(self.cfg["icon"])
             except Exception:
                 pass
-        self.small_font = ctk.CTkFont(size=18)
-        self.jog_font = ctk.CTkFont(size=26, weight="bold")
 
         # ---- State ----
-        self.pos_var = {ax: ctk.StringVar(value="N/A") for ax in ("X", "Y", "Z", "R")}
-        self.jog_enabled = ctk.BooleanVar(value=True)
-        self.locked = ctk.BooleanVar(value=False)
-        self.kb_enabled = ctk.BooleanVar(value=self.cfg["keyboard"] and keyboard is not None)
-        self.step_var = ctk.StringVar(value="100" if self.unit.get() == "\u00b5m" else "0.10")
+        step = "100" if self.unit.get() == "\u00b5m" else "0.10"
+        self.pos_var = {ax: tk.StringVar(value="N/A") for ax in ("X", "Y", "Z", "R")}
+        self.rel_var = {ax: tk.StringVar(value=v) for ax, v in (("X", step), ("Y", step), ("Z", "0.010"), ("R", "1"))}
+        self.speed_var = {ax: tk.StringVar() for ax in ("X", "Y", "Z", "R")}
+        self.accel_var = {ax: tk.StringVar() for ax in ZR_AXES}
+        self.entries = {}                      # (axis, "pos" | "rel" | "speed" | "accel") -> Entry
+        self.jog_enabled = tk.BooleanVar(value=True)
+        self.locked = tk.BooleanVar(value=False)
+        self.kb_enabled = tk.BooleanVar(value=self.cfg["keyboard"] and keyboard is not None)
         # The switches; code reads cfg["mirror"], which other threads may use too.
-        self.mirror_var = {ax: ctk.BooleanVar(value=on) for ax, on in self.cfg["mirror"].items()}
+        self.mirror_var = {ax: tk.BooleanVar(value=on) for ax, on in self.cfg["mirror"].items()}
         self._goto_thread = None
         self._goto_stop = threading.Event()
         self._lock_controls = []
-        self.status_var = ctk.StringVar(value="")
+        self.status_var = tk.StringVar(value="")
 
         # ---- Stage API: one bridge process owns every controller ----
         self.api = self._open_api()
@@ -655,6 +658,10 @@ class PearlStageGUI(ctk.CTk):
     def _is_locked(self) -> bool:
         return bool(self.locked.get())
 
+    def _toggle_lock(self):
+        self.locked.set(not self.locked.get())
+        self._apply_lock_state()
+
     def _apply_lock_state(self):
         locked = self._is_locked()
         if locked:
@@ -662,6 +669,7 @@ class PearlStageGUI(ctk.CTk):
                 self.stop_all()
             except Exception:
                 pass
+        ui.paint_lock(self.lock_btn, locked)
         for w in self._lock_controls:
             try:
                 w.configure(state="disabled" if locked else "normal")
@@ -702,35 +710,54 @@ class PearlStageGUI(ctk.CTk):
         return max(x0, min(x1, x)), max(y0, min(y1, y))
 
     def _setup_axes(self):
-        u, name = self._u(), self.unit.get()
+        """Redraw the X-Y plot: Star's grid and axes, scaled to the travel limits."""
         self.EXTENT = self._plot_extent()
-        x0, x1, y0, y1 = (v * u for v in self.EXTENT)
-        ax = self.ax
-        ax.clear()
-        ax.set_xlim(x0, x1)
-        ax.set_ylim(y0, y1)
-        ax.set_aspect("equal", adjustable="box")
-        ax.axvline(0, linewidth=1)
-        ax.axhline(0, linewidth=1)
-        ax.grid(True, linewidth=0.5)
-        ax.set_xlabel(f"X ({name})")
-        ax.set_ylabel(f"Y ({name})")
-        (self.point,) = ax.plot([0], [0], marker="o", markersize=10, linestyle="")
-        self._drawn_point = None
-        self.fig.tight_layout()
-        self.canvas.draw_idle()
+        x0, x1, y0, y1 = self.EXTENT
+        c, lo, hi = self.canvas, PLOT_MARGIN, PLOT_PX - PLOT_MARGIN
+        self._plot_scale = (hi - lo) / max(x1 - x0, y1 - y0)
+        c.delete("all")
+        for i in range(5):
+            v = lo + i * (hi - lo) / 4
+            c.create_line(v, lo, v, hi, fill=T["grid"])
+            c.create_line(lo, v, hi, v, fill=T["grid"])
+        cx, cy = self._to_canvas(*self._clamp_plot(0.0, 0.0))
+        c.create_line(lo, cy, hi, cy, fill=ui.UI_BORDER)
+        c.create_line(cx, lo, cx, hi, fill=ui.UI_BORDER)
+        for x, y, text, anchor in ((hi - 4, cy - 10, "X", "e"), (cx + 10, lo + 4, "Y", "n"), (cx + 6, cy + 4, "0", "nw")):
+            c.create_text(x, y, text=text, anchor=anchor, fill=ui.UI_FG, font=ui.font("coord"))
+        self.point = c.create_oval(0, 0, 0, 0, fill=ui.ACTIVE_BG, outline=ui.UI_BORDER)
+        self._place_point(getattr(self, "_drawn_point", None) or (0.0, 0.0))
+        u, (_, fmt), name = self._u(), UNITS[self.unit.get()], self.unit.get()
+        fmt = "{:+.2f}" if name == "mm" else "{:+.0f}"
+        self.range_var.set("   ".join(f"{a} {fmt.format(p * u)} to {fmt.format(q * u)} {name}"
+                                      for a, p, q in (("X", x0, x1), ("Y", y0, y1))))
 
-    def _on_unit_change(self, value=None):
-        old = getattr(self, "_unit_shown", "mm")
-        new = self.unit.get()
-        if old != new:
+    def _to_canvas(self, x: float, y: float):
+        x0, x1, y0, y1 = self.EXTENT
+        return (PLOT_PX / 2 + (x - (x0 + x1) / 2) * self._plot_scale,
+                PLOT_PX / 2 - (y - (y0 + y1) / 2) * self._plot_scale)
+
+    def _from_canvas(self, px: float, py: float):
+        x0, x1, y0, y1 = self.EXTENT
+        return ((px - PLOT_PX / 2) / self._plot_scale + (x0 + x1) / 2,
+                (PLOT_PX / 2 - py) / self._plot_scale + (y0 + y1) / 2)
+
+    def _place_point(self, xy_mm):
+        self._drawn_point = xy_mm
+        px, py = self._to_canvas(*xy_mm)
+        self.canvas.coords(self.point, px - 4, py - 4, px + 4, py + 4)
+
+    def _set_unit(self, new: str):
+        old = self.unit.get()
+        if new == old:
+            return
+        self.unit.set(new)
+        for ax in ("X", "Y"):
             try:
-                step = float(self.step_var.get()) / UNITS[old][0] * UNITS[new][0]
-                self.step_var.set(f"{step:.4f}".rstrip("0").rstrip(".") if new == "mm" else f"{step:g}")
+                step = float(self.rel_var[ax].get()) / UNITS[old][0] * UNITS[new][0]
+                self.rel_var[ax].set(f"{step:.4f}".rstrip("0").rstrip(".") if new == "mm" else f"{step:g}")
             except ValueError:
                 pass
-        self._unit_shown = new
-        self.step_unit_label.configure(text=new)
         self._setup_axes()
         save_config_value(CONFIG_PATH, "Display", "units", "um" if new != "mm" else "mm")
 
@@ -738,217 +765,285 @@ class PearlStageGUI(ctk.CTk):
     # Layout
     # ------------------------------------------------------------------
     def _build_layout(self):
-        root = ctk.CTkFrame(self)
-        root.pack(fill="both", expand=True, padx=16, pady=16)
-        LEFT_W, MID_W, RIGHT_W = 520, 220, 330
-        root.grid_columnconfigure(0, weight=1, minsize=LEFT_W)
-        root.grid_columnconfigure(1, weight=0, minsize=MID_W)
-        root.grid_columnconfigure(2, weight=0, minsize=RIGHT_W)
-        root.grid_rowconfigure(0, weight=1)
+        """Global / X-Y and Z, R cards / Logger / status bar, as on Transfer Star."""
+        main = tk.Frame(self, bg=T["bg"])
+        main.pack(fill="both", expand=True, padx=4, pady=4)
+        for col in (0, 1):
+            main.grid_columnconfigure(col, weight=1, uniform="cards")
+        main.grid_rowconfigure(3, weight=1)
+        self._build_global(ui.card(main, row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4)))
+        self._build_xy(ui.card(main, row=1, column=0, rowspan=2, sticky="nsew", padx=(0, 2), pady=(0, 4)))
+        self._build_z(ui.card(main, row=1, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
+        self._build_r(ui.card(main, row=2, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
+        self._build_logger(ui.card(main, row=3, column=0, columnspan=2, sticky="nsew"))
 
-        left = ctk.CTkFrame(root)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
-        left.grid_rowconfigure(1, weight=1)
-        left.grid_columnconfigure(0, weight=1)
-        mid = ctk.CTkFrame(root, width=MID_W)
-        mid.grid(row=0, column=1, sticky="nsew", padx=(0, 14))
-        mid.grid_columnconfigure(0, weight=1)
-        mid.grid_propagate(False)
-        right = ctk.CTkFrame(root, width=RIGHT_W)
-        right.grid(row=0, column=2, sticky="nsew")
-        right.grid_columnconfigure(0, weight=1)
-        right.grid_rowconfigure(3, weight=1)
-        right.grid_propagate(False)
+        tk.Frame(self, bg=T["border"], height=1).pack(fill="x")
+        bar = ui.frame(self)
+        bar.pack(fill="x")
+        self.live_label = ui.label(bar, "", "small")
+        self.live_label.pack(side="right", padx=14)
+        self.status_label = ui.label(bar, "", "button", fg=T["text_dim"], textvariable=self.status_var, anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True, padx=14, pady=3)
+        self.bind_all("<Button-1>", self._leave_entry, add="+")
 
-        # ---- readout
-        top = ctk.CTkFrame(left, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 6))
-        for i, ax in enumerate(("X", "Y")):
-            ctk.CTkLabel(top, text=f"{ax}:", font=self.small_font).grid(row=0, column=3 * i, sticky="w")
-            ctk.CTkLabel(top, textvariable=self.pos_var[ax], font=self.small_font).grid(
-                row=0, column=3 * i + 1, sticky="w", padx=(6, 0))
-            ctk.CTkLabel(top, text="", width=50).grid(row=0, column=3 * i + 2)
+    def _leave_entry(self, event):
+        """A click outside a field ends typing in it."""
+        if not isinstance(event.widget, (tk.Entry, tk.Text)):
+            self.focus_set()
 
-        plot_frame = ctk.CTkFrame(left)
-        plot_frame.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 4))
-        plot_frame.grid_rowconfigure(0, weight=1)
-        plot_frame.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(left, textvariable=self.status_var, font=ctk.CTkFont(size=13),
-                     wraplength=LEFT_W, justify="left", anchor="w").grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
-        self.fig = Figure(figsize=(6, 6), dpi=100)
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.fig, master=plot_frame)
-        self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
-        self.canvas.mpl_connect("button_press_event", self._on_plot_double_click)
-        self.canvas.mpl_connect("resize_event", lambda _e: self.fig.tight_layout())
+    def _title(self, parent, text, help_title, help_text):
+        row = ui.frame(parent)
+        row.pack(fill="x", padx=8, pady=(6, 4))
+        ui.label(row, text, "title", True).pack(side="left", padx=(0, 6))
+        ui.button(row, "?", lambda: ui.popup(self, help_title, help_text), 2).pack(side="left")
+        return row
+
+    def _control(self, widget, *axes):
+        """Off while locked; off for good if none of its axes is used."""
+        if axes and not any(self.active[ax] for ax in axes):
+            widget.configure(state="disabled")
+        else:
+            self._lock_controls.append(widget)
+        return widget
+
+    def _field(self, parent, ax, key, width, kind="table", on_enter=None):
+        var = {"pos": self.pos_var, "rel": self.rel_var, "speed": self.speed_var, "accel": self.accel_var}[key][ax]
+        e = self.entries[ax, key] = self._control(ui.entry(parent, var, width, kind), ax)
+        e.bind("<Return>", lambda _e: on_enter(ax) if on_enter else self.focus_set())
+        e.bind("<Escape>", lambda _e: self.focus_set())
+        return e
+
+    def _build_global(self, card):
+        row = ui.frame(card)
+        row.pack(fill="x", padx=8, pady=6)
+        ui.label(row, "Global", "title", True).pack(side="left", padx=(0, 6))
+        ui.button(row, "?", lambda: ui.popup(self, "Transfer Pearl Stage Control", (
+            "Auto Zero: drives X and Y to both ends of their travel and sets 0 in the middle. Clear the stage first.\n\n"
+            "mm / \u00b5m: unit of the X and Y positions and steps.\n\n"
+            "Hold to jog: on = holding an arrow, +, \u2212, Up or Down keeps moving until release; "
+            "off = every press is one step.\n\n"
+            "Position Unlock / Lock: Lock stops every axis and blocks all moves.\n\n"
+            "Stop All: stops X, Y, Z and R, and cancels Auto Zero. It always works, locked or not.")), 2).pack(
+            side="left", padx=(0, 8))
+        self.autozero_btn = self._control(ui.button(row, "Auto Zero", self.auto_zero, 14), "X", "Y")
+        self.autozero_btn.pack(side="left", padx=(0, 14))
+        self.unit_btns = {}
+        for name in UNITS:
+            b = self.unit_btns[name] = ui.button(row, name, lambda n=name: self._set_unit(n), 4)
+            b.pack(side="left", padx=(0, 4))
+
+        def paint_units(*_):
+            for name, b in self.unit_btns.items():
+                ui.paint(b, name == self.unit.get())
+        self.unit.trace_add("write", paint_units)
+        paint_units()
+        self._control(ui.toggle(row, "Hold to jog", self.jog_enabled, width=12)).pack(side="left", padx=(10, 14))
+        ui.label(row, "Position").pack(side="left", padx=(0, 6))
+        self.lock_btn = ui.button(row, "Unlock", self._toggle_lock, 7)
+        self.lock_btn.pack(side="left")
+        self.stop_btn = ui.stop_button(row, "Stop All", self.stop_all, 17, big=True)
+        self.stop_btn.pack(side="right", padx=(16, 0))
+
+    def _axis_table(self, parent, axes, accel):
+        """Axis | Position | - | Relative | + | Speed (| Acc), as Star's axis table."""
+        heads = ["Axis", "Position", "", "-", "Relative", "+", "", "Speed", ""] + (["Acc", ""] if accel else [])
+        t = ui.frame(parent)
+        t.pack(fill="x", padx=4, pady=(0, 6))
+        for col, text in enumerate(heads):
+            ui.label(t, text, "table", True, fg=T["text"]).grid(row=0, column=col, sticky="ew", padx=1, pady=(0, 1))
+            t.grid_columnconfigure(col, weight=1 if text in ("Position", "Relative", "Speed", "Acc") else 0)
+        for row, ax in enumerate(axes, start=1):
+            xy = ax in ("X", "Y")
+            unit = {"textvariable": self.unit} if xy else {"text": ZR_UNIT[ax]}
+            rate = "mm" if xy else ZR_UNIT[ax]
+            put = dict(row=row, sticky="ew", padx=1, pady=1)
+            ui.label(t, ax, "table", True, fg=T["text"], width=3).grid(column=0, **put)
+            self._field(t, ax, "pos", 9, on_enter=self._send_position).grid(column=1, **put)
+            ui.label(t, **unit).grid(column=2, **put)
+            for col, sgn, sym in ((3, -1, "-"), (5, +1, "+")):
+                b = self._control(ui.button(t, sym, width=2), ax)
+                b.grid(column=col, **put)
+                if xy:
+                    move = (sgn, 0) if ax == "X" else (0, -sgn)
+                    self._tap_hold(b, lambda m=move: self._step_move(*m), lambda m=move: self._start_hold_xy(*m),
+                                   self._stop_xy)
+                else:
+                    self._tap_hold(b, lambda s=sgn, a=ax: self._zr_rel(a, s), lambda s=sgn, a=ax: self._zr_hold(a, s),
+                                   lambda a=ax: self._zr_stop(a))
+            self._field(t, ax, "rel", 6).grid(column=4, **put)
+            ui.label(t, **unit).grid(column=6, **put)
+            self._field(t, ax, "speed", 6, on_enter=self._send_xy_speed if xy else self._zr_set_motion).grid(column=7, **put)
+            ui.label(t, f"{rate}/s").grid(column=8, **put)
+            if accel:
+                self._field(t, ax, "accel", 6, on_enter=self._zr_set_motion).grid(column=9, **put)
+                ui.label(t, f"{rate}/s\u00b2").grid(column=10, **put)
+
+    def _build_xy(self, card):
+        lo, hi = self.speed_range or (0, 0)
+        self._title(card, "X / Y", "X / Y", (
+            "Position: type a position and press Enter to go there. A red ? means the position is not known: run Auto Zero.\n\n"
+            "Relative: the step of the - and + buttons and of the arrows. Click = one step, hold = move until release.\n\n"
+            f"Speed: X and Y share one speed. Type {lo:.2f} to {hi:.2f} mm/s and press Enter, or use the Speed boxes. "
+            "The controllers have fixed speed levels, so each axis shows the real speed it runs at.\n\n"
+            "Plot: double-click to go there.\n\n"
+            "Mirror: reverses the axis in the position, the plot and the arrows."))
+        self._axis_table(card, ("X", "Y"), accel=False)
+
+        row = ui.frame(card)
+        row.pack(pady=(2, 8))
+        plot = ui.frame(row)
+        plot.grid(row=0, column=0, padx=(0, 22))
+        ui.label(plot, "X-Y Coordinate", "coord", anchor="w").pack(fill="x", pady=(0, 4))
+        self.canvas = tk.Canvas(plot, width=PLOT_PX, height=PLOT_PX, bg=ui.UI_BG, highlightthickness=1,
+                                highlightbackground=ui.UI_BORDER)
+        self.canvas.pack()
+        self.canvas.bind("<Double-Button-1>", self._on_plot_double_click)
+        self.range_var = tk.StringVar()
+        ui.label(plot, "", "small", fg=T["text_dim"], textvariable=self.range_var).pack(pady=(3, 0))
         self._setup_axes()
 
-        # ---- middle: XY controls
-        self.icon_stop = ctk.CTkImage(Image.open(os.path.join(BASE_DIR, "stop.png")), size=(64, 64))
-        stop_row = ctk.CTkFrame(mid, fg_color="transparent")
-        stop_row.grid(row=0, column=0, sticky="w", padx=10, pady=(14, 8))
-        self.stop_btn = ctk.CTkButton(stop_row, text="", image=self.icon_stop, width=64, height=64,
-                                      fg_color="transparent", hover=False, border_width=0, corner_radius=0,
-                                      command=self.stop_all)
-        self.stop_btn.grid(row=0, column=0, rowspan=2)
-        self._lock_controls.append(self.stop_btn)
-        self.autozero_btn = ctk.CTkButton(stop_row, text="Auto Zero", width=100, height=40,
-                                          font=self.small_font, command=self.auto_zero)
-        self.autozero_btn.grid(row=0, column=1, padx=(12, 0))
-        self._lock_controls.append(self.autozero_btn)
-        self.gozero_btn = ctk.CTkButton(stop_row, text="Go to 0", width=100, height=32,
-                                        font=self.small_font, command=self.go_to_zero)
-        self.gozero_btn.grid(row=1, column=1, padx=(12, 0), pady=(8, 0))
-        self._lock_controls.append(self.gozero_btn)
-
-        row = ctk.CTkFrame(mid, fg_color="transparent")
-        row.grid(row=1, column=0, sticky="w", padx=14, pady=(6, 6))
-        self.jog_cb = ctk.CTkCheckBox(row, text="Jog", variable=self.jog_enabled, font=self.small_font, width=1)
-        self.jog_cb.grid(row=0, column=0, sticky="w", padx=(0, 12))
-        self._lock_controls.append(self.jog_cb)
-        self.lock_cb = ctk.CTkCheckBox(row, text="Lock", variable=self.locked, font=self.small_font,
-                                       command=self._apply_lock_state, width=1)
-        self.lock_cb.grid(row=0, column=1, sticky="w")
-        for i, ax in enumerate(("X", "Y")):
-            sw = ctk.CTkSwitch(row, text=f"{ax} Mirror", variable=self.mirror_var[ax], font=self.small_font,
-                               command=lambda ax=ax: self._on_mirror(ax))
-            sw.grid(row=1 + i, column=0, columnspan=2, sticky="w", pady=(8 if i == 0 else 4, 0))
-            self._lock_controls.append(sw)
-        self.unit_btn = ctk.CTkSegmentedButton(row, values=list(UNITS), variable=self.unit,
-                                               command=self._on_unit_change, font=self.small_font)
-        self.unit_btn.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
-
-        step_row = ctk.CTkFrame(mid, fg_color="transparent")
-        step_row.grid(row=2, column=0, sticky="ew", padx=10, pady=(10, 6))
-        ctk.CTkLabel(step_row, text="Step", font=self.small_font).grid(row=0, column=0, sticky="w")
-        self.step_entry = ctk.CTkEntry(step_row, textvariable=self.step_var, width=100, height=34,
-                                       justify="right", font=self.small_font)
-        self.step_entry.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self._lock_controls.append(self.step_entry)
-        self.step_unit_label = ctk.CTkLabel(step_row, text=self.unit.get(), font=self.small_font)
-        self.step_unit_label.grid(row=0, column=2, sticky="w", padx=(6, 0))
-        self._unit_shown = self.unit.get()
-
-        speed_row = ctk.CTkFrame(mid, fg_color="transparent")
-        speed_row.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
-        speed_row.grid_columnconfigure(1, weight=1)
-        self.speed_label = ctk.CTkLabel(speed_row, text="", font=ctk.CTkFont(size=13), anchor="w")
-        self.speed_label.grid(row=1, column=0, columnspan=2, sticky="w")
-        self.speed_slider = None
-        self._speed_after_id = None
-        if self.speed_range:
-            lo, hi = self.speed_range
-            ctk.CTkLabel(speed_row, text="Speed", font=self.small_font).grid(row=0, column=0, sticky="w")
-            self.speed_slider = ctk.CTkSlider(speed_row, from_=lo, to=hi, number_of_steps=500,
-                                              command=self._on_speed_slide)
-            self.speed_slider.set(min(hi, max(lo, self.speed_mm)))
-            self.speed_slider.grid(row=0, column=1, sticky="ew", padx=(8, 0))
-            self._lock_controls.append(self.speed_slider)
-            ctk.CTkLabel(speed_row, text=f"Range {lo:.3f} - {hi:.3f} mm/s", font=ctk.CTkFont(size=12),
-                         text_color="gray45", anchor="w").grid(row=2, column=0, columnspan=2, sticky="w")
-        self._show_speed()
-
-        pad = ctk.CTkFrame(mid)
-        pad.grid(row=4, column=0, sticky="n", padx=10, pady=(0, 10))
-        arrows = {"\u2196": (-1, -1), "\u2191": (0, -1), "\u2197": (1, -1), "\u2190": (-1, 0),
-                  "\u2192": (1, 0), "\u2199": (-1, 1), "\u2193": (0, 1), "\u2198": (1, 1)}
-        layout = [["\u2196", "\u2191", "\u2197"], ["\u2190", None, "\u2192"], ["\u2199", "\u2193", "\u2198"]]
-        for r in range(3):
-            for c in range(3):
-                sym = layout[r][c]
-                if sym is None:
-                    ctk.CTkLabel(pad, text="", width=48, height=48).grid(row=r, column=c, padx=3, pady=3)
+        pad = ui.frame(row)
+        pad.grid(row=0, column=1)
+        for r, line in enumerate(("\u2196\u2191\u2197", "\u2190 \u2192", "\u2199\u2193\u2198")):
+            for c, sym in enumerate(line):
+                dx, dy = c - 1, r - 1
+                if not (dx or dy):
                     continue
-                dx, dy = arrows[sym]
-                b = ctk.CTkButton(pad, text=sym, width=48, height=48, font=self.jog_font)
-                b.grid(row=r, column=c, padx=3, pady=3)
+                b = ui.button(pad, sym, width=3)
+                b.configure(font=ui.font("title", True), height=2)
+                b.grid(row=r, column=c, padx=2, pady=2)
                 if (dx and not self.active["X"]) or (dy and not self.active["Y"]):
                     b.configure(state="disabled")
                     continue
+                self._control(b)
                 self._tap_hold(b, lambda dx=dx, dy=dy: self._step_move(dx, dy),
                                lambda dx=dx, dy=dy: self._start_hold_xy(dx, dy), self._stop_xy)
-                self._lock_controls.append(b)
 
-        # ---- right: Z (stamp) and R
-        self.zr_entries = {}
-        for i, ax in enumerate(ZR_AXES):
-            self._zr_frame(right, ax).grid(row=i, column=0, sticky="ew", padx=10, pady=(10 if i == 0 else 6, 0))
+        row = ui.frame(card)
+        row.pack(fill="x", padx=8, pady=(4, 6))
+        ui.label(row, "Speed").pack(side="left", padx=(0, 6))
+        self.speed_boxes = {}
+        for v in SPEED_BOXES:
+            if self.speed_range and lo <= v <= hi:
+                b = self._control(ui.button(row, f"{v:.2f}", lambda v=v: self._set_xy_speed(v), 5, height=2), "X", "Y")
+                b.pack(side="left", padx=(0, 4))
+                self.speed_boxes[v] = b
+        ui.stop_button(row, "Stop", self._stop_xy_button, 13, big=True, height=2).pack(side="right")
 
-        kb_row = ctk.CTkFrame(right, fg_color="transparent")
-        kb_row.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 4))
-        self.kb_cb = ctk.CTkCheckBox(kb_row, text="Keyboard Z (global)", variable=self.kb_enabled,
-                                     font=ctk.CTkFont(size=14), width=1)
-        self.kb_cb.grid(row=0, column=0, sticky="w")
+        row = ui.frame(card)
+        row.pack(fill="x", padx=8, pady=(4, 8))
+        ui.label(row, "Mirror").pack(side="left", padx=(0, 6))
+        for ax in ("X", "Y"):
+            self._control(ui.toggle(row, ax, self.mirror_var[ax], lambda ax=ax: self._on_mirror(ax), 5), ax).pack(
+                side="left", padx=(0, 4))
+        self.gozero_btn = self._control(ui.button(row, "Go to 0", self._ask_go_to_zero, 10), "X", "Y")
+        self.gozero_btn.pack(side="right")
+        self._show_speed()
+
+    def _build_z(self, card):
+        lo, hi = self.cfg["zr"]["Z"]["limits"]
+        body = ui.frame(card)
+        body.pack(fill="both", expand=True)
+        self._title(body, "Z", "Z (stamp height)", (
+            "Position: type a height and press Enter to go there.\n\n"
+            "Up / Down: click = one Relative step, hold = move at Speed until release.\n\n"
+            "Speed, Acc: type a value and press Enter. Defaults restores the values in config.ini.\n\n"
+            f"Height: the line shows Z between its limits, {lo:g} and {hi:g} mm.\n\n"
+            "Keyboard Z: the Ctrl and NumLock shortcuts, which also work while another program is in front."))
+        mid = ui.frame(body)
+        mid.pack(fill="both", expand=True, padx=8)
+        mid.grid_columnconfigure(1, weight=1)
+        values = ui.frame(mid)
+        values.grid(row=0, column=0, sticky="nw")
+        for r, (text, key, unit, width, enter) in enumerate((
+                ("Position", "pos", "mm", 10, self._send_position), ("Relative", "rel", "mm", 8, None),
+                ("Speed", "speed", "mm/s", 8, self._zr_set_motion), ("Acc", "accel", "mm/s\u00b2", 8, self._zr_set_motion))):
+            ui.label(values, text, width=9, anchor="w").grid(row=r, column=0, sticky="w", pady=3)
+            self._field(values, "Z", key, width, "focus", enter).grid(row=r, column=1, sticky="w", padx=(0, 6), pady=3)
+            ui.label(values, unit, anchor="w").grid(row=r, column=2, sticky="w", pady=3)
+        gauge = ui.frame(mid)
+        gauge.grid(row=0, column=1, sticky="n")
+        ui.label(gauge, "Height", "coord").pack()
+        self.height_canvas = tk.Canvas(gauge, width=90, height=112, bg=T["panel"], highlightthickness=0, bd=0)
+        self.height_canvas.pack()
+        self._drawn_z = None
+        btns = ui.frame(mid)
+        btns.grid(row=0, column=2, sticky="ne")
+        for text, sgn in (("Up", +1), ("Stop", 0), ("Down", -1)):
+            if sgn:
+                b = self._control(ui.button(btns, text, width=8, height=2), "Z")
+                self._tap_hold(b, lambda s=sgn: self._zr_rel("Z", s), lambda s=sgn: self._zr_hold("Z", s),
+                               lambda: self._zr_stop("Z"))
+            else:
+                b = ui.stop_button(btns, text, lambda: self._zr_stop("Z"), 8, height=2)
+            b.pack(fill="x", pady=(0, 4))
+        row = self._zr_bottom(body, "Z")
+        self.kb_btn = ui.toggle(row, "Keyboard Z", self.kb_enabled, width=11)
+        self.kb_btn.pack(side="left", padx=(0, 4))
         if keyboard is None:
-            self.kb_cb.configure(state="disabled", text="Keyboard Z (install 'keyboard')")
-        ctk.CTkButton(kb_row, text="?", width=28, height=24, command=self._show_keys).grid(row=0, column=1, padx=(8, 0))
-        self._lock_controls.append(self.kb_cb)
+            self.kb_btn.configure(state="disabled", text="No keyboard")
+        else:
+            self._control(self.kb_btn, "Z")
+        ui.button(row, "?", self._show_keys, 2).pack(side="left")
 
-        self.log_box = ctk.CTkTextbox(right, font=ctk.CTkFont(family="Consolas", size=11), wrap="none")
-        self.log_box.grid(row=3, column=0, sticky="nsew", padx=10, pady=(4, 10))
-        self.log_box.configure(state="disabled")
+    def _build_r(self, card):
+        lo, hi = self.cfg["zr"]["R"]["limits"]
+        self._title(card, "R", "R (rotation)", (
+            "Position: type an angle and press Enter to go there.\n\n"
+            "- / +: click = one Relative step, hold = move at Speed until release.\n\n"
+            "Speed, Acc: type a value and press Enter. Defaults restores the values in config.ini.\n\n"
+            f"Limits: {lo:g} to {hi:g}\u00b0."))
+        self._axis_table(card, ("R",), accel=True)
+        row = self._zr_bottom(card, "R")
+        ui.stop_button(row, "Stop", lambda: self._zr_stop("R"), 10).pack(side="left")
 
-    def _zr_frame(self, parent, ax):
-        unit = ZR_UNIT[ax]
-        f = ctk.CTkFrame(parent)
-        for col, width in ((0, 58), (1, 80), (2, 58), (3, 58)):  # same columns in Z and R
-            f.grid_columnconfigure(col, minsize=width)
-        name = "Z (stamp height)" if ax == "Z" else "R (rotation)"
-        ctk.CTkLabel(f, text=name, font=ctk.CTkFont(size=16, weight="bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 0))
-        ctk.CTkLabel(f, textvariable=self.pos_var[ax], font=self.small_font).grid(
-            row=0, column=2, columnspan=2, sticky="e", padx=8, pady=(6, 0))
-        lo, hi = self.cfg["zr"][ax]["limits"]
-        ctk.CTkLabel(f, text=f"limits {lo:g} to {hi:g} {unit}", font=ctk.CTkFont(size=11),
-                     text_color="gray45").grid(row=1, column=0, columnspan=5, sticky="w", padx=8)
+    def _zr_bottom(self, parent, ax):
+        row = ui.frame(parent)
+        row.pack(fill="x", side="bottom", padx=8, pady=(4, 8))
+        self._control(ui.button(row, "Go to 0", lambda: self._zr_home(ax), 10), ax).pack(side="right")
+        self._control(ui.button(row, "Defaults", lambda: self._zr_defaults(ax), 10), ax).pack(side="right", padx=(0, 4))
+        return row
 
-        def entry(row, col, label, value, width=70):
-            ctk.CTkLabel(f, text=label, font=ctk.CTkFont(size=14)).grid(row=row, column=col, sticky="e", padx=(8, 4), pady=3)
-            e = ctk.CTkEntry(f, width=width, justify="right")
-            e.insert(0, value)
-            e.grid(row=row, column=col + 1, sticky="w", pady=3)
-            self._lock_controls.append(e)
-            return e
+    def _draw_height(self, z):
+        """Z between its limits; z None = not connected."""
+        self._drawn_z = z
+        lo, hi = self.cfg["zr"]["Z"]["limits"]
+        c, x, top, bottom = self.height_canvas, 32, 6, 106
+        c.delete("all")
+        c.create_rectangle(x - 3, top, x + 3, bottom, fill=ui.UI_BG, outline=ui.UI_BORDER)
+        for y, v in ((top + 2, hi), (bottom - 2, lo)):
+            c.create_text(x + 18, y, text=f"{v:g}", anchor="w", fill=T["text_dim"], font=ui.font("small"))
+        if z is not None:
+            y = bottom - (max(lo, min(hi, z)) - lo) / (hi - lo) * (bottom - top)
+            c.create_line(x - 12, y, x + 12, y, fill=ui.ACTIVE_BG, width=2)
 
-        abs_e = entry(2, 0, "Abs", "0")
-        b = ctk.CTkButton(f, text="Go", width=44, command=lambda: self._zr_abs(ax))
-        b.grid(row=2, column=2, padx=4)
-        self._lock_controls.append(b)
-        rel_e = entry(3, 0, "Rel", "0.010" if ax == "Z" else "1")
-        for col, sgn, sym in ((2, +1, "+"), (3, -1, "\u2212")):
-            b = ctk.CTkButton(f, text=sym, width=44, font=ctk.CTkFont(size=18, weight="bold"))
-            b.grid(row=3, column=col, padx=(4, 0) if col == 2 else (2, 4))
-            self._tap_hold(b, lambda s=sgn: self._zr_rel(ax, s), lambda s=sgn: self._zr_hold(ax, s),
-                           lambda: self._zr_stop(ax))
-            self._lock_controls.append(b)
-        v_e = entry(4, 0, f"Speed", "")
-        a_e = entry(5, 0, f"Accel", "")
-        ctk.CTkLabel(f, text=f"{unit}/s", font=ctk.CTkFont(size=12)).grid(row=4, column=2, sticky="w")
-        ctk.CTkLabel(f, text=f"{unit}/s\u00b2", font=ctk.CTkFont(size=12)).grid(row=5, column=2, sticky="w")
-        v_e.bind("<Return>", lambda _e: self._zr_set_motion(ax))
-        a_e.bind("<Return>", lambda _e: self._zr_set_motion(ax))
-        b = ctk.CTkButton(f, text="Set", width=44, command=lambda: self._zr_set_motion(ax))
-        b.grid(row=4, column=3, rowspan=2, padx=(2, 4))
-        self._lock_controls.append(b)
+    def _build_logger(self, card):
+        ui.label(card, "Logger", "title", True, anchor="w").pack(fill="x", padx=8, pady=(6, 4))
+        top = ui.frame(card)
+        top.pack(fill="x", padx=8, pady=(0, 6))
+        top.grid_columnconfigure(1, weight=1)
+        ui.label(top, "Path", fg=T["text_dim"]).grid(row=0, column=0, padx=(0, 6))
+        self.log_path_var = tk.StringVar(value=self.cfg["log_root"])
+        e = ui.entry(top, self.log_path_var, 80, "label")
+        e.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        e.bind("<Return>", lambda _e: self.focus_set())
+        e.bind("<FocusOut>", lambda _e: self._set_log_root(self.log_path_var.get()))
+        ui.button(top, "Browse", self._browse_log_root, 7).grid(row=0, column=2)
+        self.log_box = tk.Text(card, height=6, wrap="word", bg=ui.UI_BG, fg=ui.UI_FG, font=ui.font("small"), state="disabled")
+        self.log_box.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        btns = ctk.CTkFrame(f, fg_color="transparent")
-        btns.grid(row=6, column=0, columnspan=5, sticky="ew", padx=6, pady=(4, 8))
-        for i, (txt, cmd) in enumerate(((f"Home {ax} (go to 0)", lambda: self._zr_home(ax)),
-                                        (f"Stop {ax}", lambda: self._zr_stop(ax)),
-                                        ("Defaults", lambda: self._zr_defaults(ax)))):
-            b = ctk.CTkButton(btns, text=txt, width=(116, 74, 78)[i], height=28, command=cmd,
-                              fg_color="#B71C1C" if txt.startswith("Stop") else None)
-            b.grid(row=0, column=i, padx=2)
-            if not txt.startswith("Stop"):
-                self._lock_controls.append(b)
-        self.zr_entries[ax] = {"abs": abs_e, "rel": rel_e, "speed": v_e, "accel": a_e}
-        if not self.active[ax]:
-            for w in f.winfo_children():
-                try:
-                    w.configure(state="disabled")
-                except Exception:
-                    pass
-        return f
+    def _browse_log_root(self):
+        path = filedialog.askdirectory(initialdir=self.cfg["log_root"], title="Folder for the log files")
+        if path:
+            self._set_log_root(path)
+
+    def _set_log_root(self, path):
+        path = path.strip()
+        if path and path != self.cfg["log_root"]:
+            self.cfg["log_root"] = path
+            save_config_value(CONFIG_PATH, "Status", "log_root", path.replace("%", "%%"))
+            self.log(f"[LOG] folder {path}")
+        self.log_path_var.set(self.cfg["log_root"])
 
     def _tap_hold(self, btn, on_tap, on_hold, on_release_hold):
         """Short press = on_tap; press longer than TAP_MS = on_hold until release.
@@ -986,7 +1081,7 @@ class PearlStageGUI(ctk.CTk):
         btn.bind("<Leave>", lambda e: release(e, tap=False))
 
     def _show_keys(self):
-        messagebox.showinfo("Keyboard Z (works in any window)", (
+        ui.popup(self, "Keyboard Z (works in any window)", (
             "Ctrl + Up / Down: move Z up / down at the slow jog speed while held\n"
             "Ctrl + .  /  Ctrl + ,  : tap = Z +/- 0.025 mm; hold = move at 0.025 mm/s\n"
             "Alt + NumLock: Z + 0.010 mm\n"
@@ -998,20 +1093,61 @@ class PearlStageGUI(ctk.CTk):
     # ------------------------------------------------------------------
     # XY motion
     # ------------------------------------------------------------------
+    def _xy_blocked(self) -> bool:
+        """Locked, or Auto Zero is running (a move would cancel it half way)."""
+        if self._is_locked():
+            return True
+        if self._auto_zeroing.is_set():
+            self._set_status("Auto Zero is running. Press Stop to cancel it.")
+            return True
+        return False
+
     def _on_plot_double_click(self, event):
-        if self._is_locked() or event.inaxes != self.ax or not getattr(event, "dblclick", False):
+        x, y = self._from_canvas(event.x, event.y)
+        if self._clamp_plot(x, y) != (x, y):   # outside the travel
             return
-        if event.button != 1 or event.xdata is None or event.ydata is None:
-            return
-        u = self._u()
-        x_plot, y_plot = self._clamp_plot(float(event.xdata) / u, float(event.ydata) / u)
-        self.goto_xy_mm(self._sign("X") * x_plot, self._sign("Y") * y_plot)
+        self.goto_xy_mm(self._sign("X") * x, self._sign("Y") * y)
+
+    @staticmethod
+    def _number(text: str):
+        try:
+            v = float(text.replace("?", "").strip())
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+
+    def _send_position(self, ax):
+        """Enter in a Position field: confirm, then go there."""
+        value = self._number(self.pos_var[ax].get())
+        xy = ax in ("X", "Y")
+        try:
+            if not self.conn[ax] or (self._xy_blocked() if xy else self._is_locked()):
+                return
+            if value is None:
+                return self._set_status(f"{ax}: that position is not a number.")
+            target = value if xy else self._zr_clamp(ax, value)
+            unit = self.unit.get() if xy else ZR_UNIT[ax]
+            note = "" if target == value else f" (its limit; you typed {value:g})"
+            if not messagebox.askyesno("Confirm move", f"Move {ax} to {target:g} {unit}{note}?"):
+                return
+            if xy:
+                mm = self._sign(ax) * value / self._u()
+                self.goto_xy_mm(mm if ax == "X" else None, mm if ax == "Y" else None)
+            elif self._zr_ok(ax):
+                self._zr_move_to(ax, target, "ABS")
+        finally:
+            self.focus_set()   # show the live position again
+
+    def _ask_go_to_zero(self):
+        if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?"):
+            self.go_to_zero()
 
     def go_to_zero(self):
         self.goto_xy_mm(0.0, 0.0)
 
-    def goto_xy_mm(self, x_mm: float, y_mm: float):
-        if self._is_locked():
+    def goto_xy_mm(self, x_mm, y_mm):
+        """Motor position in mm; None = leave that axis alone."""
+        if self._xy_blocked():
             return
         self._goto_stop.set()
         if self._goto_thread and self._goto_thread.is_alive():
@@ -1024,26 +1160,23 @@ class PearlStageGUI(ctk.CTk):
         for ax, mm in (("X", x_mm), ("Y", y_mm)):
             if stop_event.is_set():
                 return
-            if self.conn[ax]:
+            if self.conn[ax] and mm is not None:
                 try:
                     self.api.move_to(ax.lower(), round(mm / self.pulse_mm[ax]) * self.pulse_mm[ax])
                 except StageError as e:
                     self._report(f"Go to {ax}", e)
 
-    def _get_step_mm(self) -> float:
-        try:
-            v = float(self.step_var.get()) / self._u()
-            return v if (math.isfinite(v) and v > 0) else 0.0
-        except Exception:
-            return 0.0
+    def _get_step_mm(self, ax: str) -> float:
+        v = self._number(self.rel_var[ax].get())
+        return v / self._u() if v and v > 0 else 0.0
 
     def _step_move(self, dx: int, dy: int):
-        step_mm = self._get_step_mm()
-        if self._is_locked() or step_mm <= 0:
+        if self._xy_blocked():
             return
         for ax, direction in self._motor_dirs(dx, dy):
-            pulses = round(step_mm / self.pulse_mm[ax])
+            pulses = round(self._get_step_mm(ax) / self.pulse_mm[ax])
             if not pulses:
+                self._set_status(f"{ax}: Relative must be a number above 0.")
                 continue
             try:
                 self.api.move_by(ax.lower(), direction * pulses * self.pulse_mm[ax])
@@ -1051,6 +1184,8 @@ class PearlStageGUI(ctk.CTk):
                 self._report(f"Step {ax}", e)
 
     def _start_hold_xy(self, dx: int, dy: int):
+        if self._xy_blocked():
+            return
         for ax, direction in self._motor_dirs(dx, dy):
             try:
                 self.api.hold(ax.lower(), direction, HOLD_PULSES)
@@ -1065,6 +1200,10 @@ class PearlStageGUI(ctk.CTk):
                     self.api.stop(ax.lower())
                 except StageError as e:
                     self._report(f"Stop {ax}", e)
+
+    def _stop_xy_button(self):
+        self._stop_xy()
+        self.log("[STOP] X/Y")
 
     # ---- XY speed (calibrated SRC-101A levels) ----
     def _init_speed_range(self):
@@ -1093,30 +1232,38 @@ class PearlStageGUI(ctk.CTk):
             self._report(f"Speed {ax}", e)
 
     def _show_speed(self):
-        got = {ax: a for ax, a in self._applied.items() if a and a.get("mmPerSec")}
+        """The real speed of each axis, and the box of the requested one."""
+        typing = self.focus_get()
+        for ax in ("X", "Y"):
+            got = self._applied.get(ax) or {}
+            if self.entries[ax, "speed"] is not typing:
+                self._set_var(self.speed_var[ax], f"{got['mmPerSec']:.3f}" if got.get("mmPerSec") else "")
+        for v, b in self.speed_boxes.items():
+            on = self.speed_mm is not None and abs(self.speed_mm - v) < 1e-6
+            if (b.cget("bg") == ui.ACTIVE_BG) != on:
+                ui.paint(b, on)
+
+    def _send_xy_speed(self, ax):
+        value = self._number(self.speed_var[ax].get())
+        self.focus_set()
         if not self.speed_range:
-            self.speed_label.configure(text=f"Speed level {MOVE_SPEED} (no speed calibration)")
-        elif got:
-            parts = "\n".join(f"{ax}: {a['mmPerSec']:.3f} mm/s (level {a['level']})" for ax, a in sorted(got.items()))
-            self.speed_label.configure(text=f"Actual\n{parts}", justify="left")
-        else:
-            self.speed_label.configure(text=f"Requested {self.speed_mm:.3f} mm/s")
+            return self._set_status(f"X/Y speed is fixed (no {SPEED_CAL_FILE}).")
+        lo, hi = self.speed_range
+        if value is None or not lo <= value <= hi:
+            return self._set_status(f"X/Y speed must be {lo:.3f} to {hi:.3f} mm/s.")
+        self._set_xy_speed(value)
 
-    def _on_speed_slide(self, value):
-        self.speed_mm = float(value)
-        self.speed_label.configure(text=f"Requested {self.speed_mm:.3f} mm/s ...")
-        if self._speed_after_id is not None:
-            self.after_cancel(self._speed_after_id)
-        self._speed_after_id = self.after(300, self._commit_speed)
-
-    def _commit_speed(self):
-        self._speed_after_id = None
-        if self._is_locked():
+    def _set_xy_speed(self, value: float):
+        """One speed for both axes; each runs at its closest controller level."""
+        if self._xy_blocked():
             return
+        self.speed_mm = value
         for ax in ("X", "Y"):
             if self.conn[ax]:
                 self._apply_speed(ax)
         self._show_speed()
+        self.log("[SPEED] " + ", ".join(f"{ax} {a['mmPerSec']:.3f} mm/s (level {a['level']})"
+                                        for ax, a in sorted(self._applied.items()) if a and a.get("mmPerSec")))
         save_config_value(CONFIG_PATH, "Motion", "speed_mm_s", f"{self.speed_mm:.4f}")
 
     # ---- Auto Zero (XY only) ----
@@ -1125,7 +1272,7 @@ class PearlStageGUI(ctk.CTk):
 
     def auto_zero(self):
         """Origin return, then the + stroke end, then 0 at the middle; limits = ends - margin."""
-        if self._is_locked():
+        if self._xy_blocked():
             return
         if self._goto_thread and self._goto_thread.is_alive():
             messagebox.showwarning("Auto Zero", "The stage is still moving. Wait or press Stop first.")
@@ -1142,6 +1289,7 @@ class PearlStageGUI(ctk.CTk):
         self.log("[AUTO ZERO] start " + "/".join(axes))
         self._goto_stop.set()
         self._goto_stop = threading.Event()
+        self._auto_zeroing.set()
         self._goto_thread = threading.Thread(target=self._auto_zero_worker, args=(axes, self._goto_stop), daemon=True)
         self._goto_thread.start()
 
@@ -1189,6 +1337,7 @@ class PearlStageGUI(ctk.CTk):
         finally:
             for ax in axes:
                 self._apply_speed(ax)
+            self._auto_zeroing.clear()
 
     def stop_all(self):
         """Big Stop: every axis, X Y Z R; also aborts Auto Zero."""
@@ -1228,27 +1377,16 @@ class PearlStageGUI(ctk.CTk):
         except StageError as e:
             self._report(f"{tag} {ax}", e)
 
-    def _zr_abs(self, ax):
-        if not self._zr_ok(ax):
-            return
-        try:
-            target = float(self.zr_entries[ax]["abs"].get().strip() or "0")
-        except ValueError:
-            return self.log(f"[ABS] bad input for {ax}")
-        self._zr_move_to(ax, target, "ABS")
-
     def _zr_rel(self, ax, sgn: int):
         if not self._zr_ok(ax):
             return
-        try:
-            step = float(self.zr_entries[ax]["rel"].get().strip() or "0") * sgn
-        except ValueError:
-            return self.log(f"[REL] bad input for {ax}")
-        if step:
-            self._zr_move_to(ax, self._zr_pos(ax) + step, "REL")
+        step = self._number(self.rel_var[ax].get())
+        if not step or step < 0:
+            return self._set_status(f"{ax}: Relative must be a number above 0.")
+        self._zr_move_to(ax, self._zr_pos(ax) + step * sgn, "REL")
 
     def _zr_home(self, ax):
-        if self._zr_ok(ax):
+        if self._zr_ok(ax) and messagebox.askyesno("Confirm move", f"Move {ax} to 0 {ZR_UNIT[ax]}?") and self._zr_ok(ax):
             self._zr_move_to(ax, 0.0, "HOME")
 
     def _zr_hold(self, ax, direction: int):
@@ -1279,15 +1417,15 @@ class PearlStageGUI(ctk.CTk):
     def _zr_set_motion(self, ax, speed=None, accel=None, confirm=True):
         if not self._zr_ok(ax):
             return
-        e = self.zr_entries[ax]
-        try:
-            speed = float(e["speed"].get()) if speed is None else speed
-            accel = float(e["accel"].get()) if accel is None else accel
-        except ValueError:
-            return self.log(f"[PARAM] bad speed/accel for {ax}")
-        if not (speed > 0 and accel > 0):
-            return self.log(f"[PARAM] speed and accel must be > 0")
+        speed = self._number(self.speed_var[ax].get()) if speed is None else speed
+        accel = self._number(self.accel_var[ax].get()) if accel is None else accel
+        self.focus_set()
+        if not (speed and accel and speed > 0 and accel > 0):
+            return self._set_status(f"{ax}: speed and acc must be numbers above 0.")
         old = self._motion.get(ax) or {}
+        # The fields show 3 decimals: one that was not edited is not a change.
+        speed, accel = (old[k] if k in old and f"{old[k]:.3f}" == f"{v:.3f}" else v
+                        for k, v in (("speed", speed), ("accel", accel)))
         if abs(speed - old.get("speed", -1)) < 1e-6 and abs(accel - old.get("accel", -1)) < 1e-6:
             return
         u = ZR_UNIT[ax]
@@ -1308,14 +1446,10 @@ class PearlStageGUI(ctk.CTk):
         self._zr_set_motion(ax, z["speed"], z["accel"])
 
     def _fill_motion(self, ax, force=False):
-        m = self._motion.get(ax) or {}
-        for key in ("speed", "accel"):
-            e = self.zr_entries[ax][key]
-            if key in m and (force or (self.focus_get() is not getattr(e, "_entry", e))):
-                text = f"{m[key]:.3f}"
-                if e.get() != text:
-                    e.delete(0, "end")
-                    e.insert(0, text)
+        m, typing = self._motion.get(ax) or {}, self.focus_get()
+        for key, var in (("speed", self.speed_var[ax]), ("accel", self.accel_var[ax])):
+            if key in m and (force or self.entries[ax, key] is not typing):
+                self._set_var(var, f"{m[key]:.3f}")
 
     # ---- keyboard (global, as MotionControl.py) ----
     def _start_extras(self):
@@ -1453,9 +1587,11 @@ class PearlStageGUI(ctk.CTk):
                             if ax in ZR_AXES and not st.get("busy"):
                                 self._zr_gui_move[ax] = False
                     failures = 0
+                    self._contact = True
                 except StageError:
                     failures += 1
                     if failures == 20:
+                        self._contact = False
                         self._set_status("Lost contact with the stage API. Restart the program.")
             self._closing.wait(POLL_INTERVAL_S)
 
@@ -1479,6 +1615,16 @@ class PearlStageGUI(ctk.CTk):
         if var.get() != text:
             var.set(text)
 
+    @staticmethod
+    def _set_color(widget, color):
+        if widget.cget("fg") != color:
+            widget.configure(fg=color)
+
+    @staticmethod
+    def _set_text(label, text):
+        if label.cget("text") != text:
+            label.configure(text=text)
+
     def update_positions(self):
         try:
             x_motor = self._pos_pulse["X"] * self.pulse_mm["X"] if self.conn["X"] else 0.0
@@ -1488,24 +1634,34 @@ class PearlStageGUI(ctk.CTk):
                 self._range_dirty = False
                 self._setup_axes()
             u, (_, fmt) = self._u(), UNITS[self.unit.get()]
-            name = self.unit.get()
+            typing = self.focus_get()
             # Only touch widgets whose text changed: redrawing every 100 ms
             # while idle cost about half a CPU core.
             for ax, v in (("X", x_plot), ("Y", y_plot)):
-                self._set_var(self.pos_var[ax], f"{fmt.format(v * u + 0.0)} {name}{'' if self._xy_known[ax] else ' ?'}" if self.conn[ax] else
-                              ("not connected" if self.active[ax] else "N/A"))
+                if self.entries[ax, "pos"] is not typing:
+                    known = self._xy_known[ax] or not self.conn[ax]
+                    self._set_var(self.pos_var[ax], fmt.format(v * u + 0.0) + ("" if known else " ?") if self.conn[ax]
+                                  else ("offline" if self.active[ax] else "N/A"))
+                    self._set_color(self.entries[ax, "pos"], T["text"] if known else T["accent2"])
             for ax in ZR_AXES:
-                self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f} {ZR_UNIT[ax]}" if self.conn[ax] else
-                              ("not connected" if self.active[ax] else "off"))
+                if self.entries[ax, "pos"] is not typing:
+                    self._set_var(self.pos_var[ax], f"{self._zr_pos(ax):+.4f}" if self.conn[ax] else
+                                  ("offline" if self.active[ax] else "off"))
                 self._fill_motion(ax)
-            px, py = self._clamp_plot(x_plot, y_plot)
-            drawn = (px * u, py * u)
-            if drawn != getattr(self, "_drawn_point", None):
-                self._drawn_point = drawn
-                self.point.set_data([drawn[0]], [drawn[1]])
-                self.canvas.draw_idle()
+            self._show_speed()
+            drawn = self._clamp_plot(x_plot, y_plot)
+            if drawn != self._drawn_point:
+                self._place_point(drawn)
+            z = self._zr_pos("Z") if self.conn["Z"] else None
+            if z != self._drawn_z or z is None and not self.height_canvas.find_all():
+                self._draw_height(z)
             if self.status_var.get() != self._status_msg:
                 self.status_var.set(self._status_msg)
+            unknown = any(self.conn[ax] and not self._xy_known[ax] for ax in ("X", "Y"))
+            attention = not self._contact or unknown and not self._auto_zeroing.is_set()
+            self._set_color(self.status_label, T["accent2"] if attention else T["text_dim"])
+            self._set_text(self.live_label, "Live" if self._contact else "Offline")
+            self._set_color(self.live_label, T["accent3"] if self._contact else T["accent2"])
             self._publish_state(x_motor, y_motor)
             lines = []
             while not self._log_lines.empty():
