@@ -97,7 +97,7 @@ class Window(unittest.TestCase):
             self.app._on_remote(pair)
 
     def still(self):
-        self.until(lambda: not any(self.app._busy.values()))
+        self.until(lambda: not any(self.web("status")[1]["data"][f"{ax}_busy"] for ax in "XYZR"))
 
     def step(self, axis, delta, **more):
         return self.web("command/axis/rel", {"axis": axis, "delta": delta, **more})
@@ -200,7 +200,9 @@ class StopsAndFaults(Window):
 
     def setUp(self):
         self.app.api.move_to("z", 1.0)
-        self.until(lambda: self.app._shown("Z") == 1.0 and not any(self.app._busy.values()))
+        self.until(lambda: self.app._shown("Z") == 1.0)
+        self.still()
+        self.until(lambda: time.time() - float(self.app._z_run) > 1)         # Remote Z/R stays off right after a restart
         self.remote(True)
         self.remote(True, "Z/R")
         self.app._remote_zr_t = 0.0
@@ -235,6 +237,79 @@ class StopsAndFaults(Window):
         self.assertEqual(after["stops"], before["stops"] + 1)
         self.assertEqual(after["remote_axes"], ["X", "Y", "Z", "R"])        # a program's Stop leaves Remote on
         self.assertEqual(self.step("Z", 0.01)[0], 200)                       # and a new step is a new step
+
+    def test_web_stop_answers_after_the_step_it_met(self):
+        done, stop, real_stop = [], [], self.app.api.stop
+
+        def met(real, *args):                          # the Stop comes while the step is being sent
+            stop.append(self.ask("command/stop_all", {}))
+            stop[0][0].join(0.4)
+            done.append("answered" if stop[0][1] else "waits")
+            real(*args)
+            done.append("move")
+        self.fault("move_to", met)
+        self.fault("stop", lambda real, *a: (real_stop(*a), done.append("stop")))
+        self.assertEqual(self.step("Z", 0.05)[0], 409)
+        self.until(lambda: stop[0][1])
+        self.assertEqual(done[:3], ["stop", "waits", "move"])                # sent at once, answered later
+        self.assertEqual(done[-1], "stop")
+        self.assertEqual(stop[0][1][0][0], 200)
+        self.wait(0.5)
+        self.assertLess(self.app._shown("Z"), 1.03)
+
+    def test_web_stop_does_not_wait_for_a_step_that_hangs(self):
+        stop, sent = [], []
+
+        def hangs(real, *args):
+            t = time.monotonic()
+            stop.append(self.ask("command/stop_all", {}))
+            stop[0][0].join()
+            sent.append(time.monotonic() - t)
+            real(*args)
+        self.fault("move_to", hangs)
+        self.step("Z", 0.05)
+        self.assertLess(sent[0], 2)
+        self.assertEqual(stop[0][1][0][0], 502)        # it cannot promise that nothing moves
+        self.assertIn("may move", stop[0][1][0][1]["error"])
+        self.wait(0.5)
+        self.assertLess(self.app._shown("Z"), 1.03)
+
+    def test_release_drops_a_step_that_waits(self):
+        def key():
+            self.app._key_jog = True
+            self.app._key_jog_stop()
+        for release in (self.app._release_xy, lambda: self.app._zr_release("R"), key):
+            before = self.status()
+            step, answer = self.ask("command/axis/rel", {"axis": "X", "delta": 0.1})
+            time.sleep(0.3)
+            release()
+            self.until(lambda: not step.is_alive())
+            self.assertEqual(answer[0][0], 409)
+            self.assertIn("stopped", answer[0][1]["error"])
+            after = self.status()
+            self.assertEqual((after["stops"], after["remote_axes"]), (before["stops"], before["remote_axes"]))
+
+    def test_step_right_after_a_manual_move(self):
+        self.app._zr_move_to("Z", 1.1, "ABS")          # not seen by a read yet
+        self.assertEqual(self.app._remote_step("axis/rel", {"axis": "X", "delta": 0.1}, self.app._stop_gen), "Z still moving")
+        self.still()
+        self.assertEqual(self.app._shown("Z"), 1.1)
+
+    def test_read_from_before_a_move(self):
+        reading, slow = threading.Event(), []          # it arrives after the move was sent
+
+        def late(real):
+            now = real()
+            if not slow:
+                slow.append(1)
+                reading.set()
+                time.sleep(0.3)
+            return now
+        self.fault("positions", late)
+        self.until(reading.is_set)
+        self.app._zr_move_to("Z", 1.15, "ABS")
+        time.sleep(0.32)
+        self.assertTrue(self.status()["data"]["Z_busy"])
 
     def test_stop_overtaken_by_the_step(self):
         def late(real, *args):                         # the Stop reaches the controller before the move
@@ -297,6 +372,104 @@ class StopsAndFaults(Window):
                 self.assertEqual(self.step("X", 0.01)[0], 200)
                 self.still()
 
+    def test_axis_left_out(self):
+        def left_out(real):
+            return {ax: st for ax, st in real().items() if ax != "z"}
+        self.fault("positions", left_out)
+        self.wait(0.3)
+        self.assertIsNone(self.status()["data"]["Z_position"])
+        self.assertIn("Z cannot be read", self.step("X", 0.1)[1]["error"])
+
+    def test_axis_not_connected(self):
+        with mock.patch.dict(self.app.conn, Z=False, R=False):               # it did not answer at the start
+            self.assertFalse(self.status()["ok"])
+            self.assertIn("cannot be read", self.step("X", 0.1)[1]["error"])
+            with mock.patch.dict(self.app.active, Z=False, R=False):         # switched off in config.ini
+                self.assertTrue(self.status()["ok"])
+                self.assertEqual(self.step("X", 0.1)[0], 200)
+                self.still()
+
+    def test_one_read_is_published_at_once(self):
+        seen, bad, track = [], [], self.app._track_xy
+
+        def no_z(real):
+            bad.append(1)
+            now = real()
+            return {"x": now["x"], "y": now["y"], "z": {"error": "no answer"}, "r": now["r"]}
+
+        def tracked(*args):                            # in the middle of working through the read
+            if bad:
+                seen.append(self.app._remote_status()["ok"])
+            track(*args)
+        with mock.patch.object(self.app, "_track_xy", tracked):
+            self.fault("positions", no_z)
+            self.until(lambda: seen)
+        self.assertFalse(seen[0])
+
+    def test_zr_not_readable(self):
+        def no_zr(real):
+            return {ax: st if ax in "xy" else {"error": "no answer"} for ax, st in real().items()}
+        self.app.api.move_to("z", 0.15)
+        self.still()
+        start = self.status()["z_run"]
+        self.fault("positions", no_zr)                 # a short one only holds the steps up
+        self.wait(0.5)
+        self.doCleanups()
+        self.wait(0.3)
+        now = self.status()
+        self.assertEqual((now["z_run"], now["remote_axes"]), (start, ["X", "Y", "Z", "R"]))
+
+        self.fault("positions", no_zr)                 # unless the readout comes back somewhere else
+        self.app.api.call("setZero", axis="z", value=0)
+        self.wait(0.5)
+        self.doCleanups()
+        self.wait(0.3)
+        now = self.status()
+        self.assertNotEqual(now["z_run"], start)
+        self.assertEqual(now["remote_axes"], ["X", "Y"])
+
+        self.wait(1)
+        self.remote(True, "Z/R")
+        with mock.patch.object(ps, "ZR_LOST_S", 0.5, create=True):
+            self.fault("positions", no_zr)
+            self.wait(1)
+            lost = self.status()
+            self.assertEqual(lost["remote_axes"], ["X", "Y"])
+            self.assertNotEqual(lost["z_run"], now["z_run"])
+            self.wait(1)
+            self.assertEqual(self.status()["z_run"], lost["z_run"])          # once
+            self.doCleanups()
+            self.wait(0.3)
+            self.assertEqual(self.status()["z_run"], lost["z_run"])
+
+    def test_switch_clicked_during_a_restart(self):
+        self.remote(False, "Z/R")
+        self.app.remote["Z/R"].set(True)               # the click, then the restart, then what the click calls
+        self.app._zr_restarted()
+        self.app._on_remote("Z/R")
+        self.wait(0.3)
+        self.assertEqual(self.status()["remote_axes"], ["X", "Y"])
+        self.assertFalse(self.app.remote["Z/R"].get())
+
+    def test_slow_read_during_a_fast_jog(self):
+        start = self.status()["z_run"]
+        self.addCleanup(self.app._zr_set_motion, "Z", 0.1, 0.5, False)
+        self.app._zr_set_motion("Z", 0.001, 0.5, False)
+
+        def slow(real):
+            time.sleep(1.5)
+            return real()
+        with mock.patch.dict(self.app.cfg["zr"]["Z"], jog_slow=0.001):
+            self.app._key_jog_start(-1, 0.1, 0.5)
+            self.wait(0.3)
+            self.fault("positions", slow)
+            self.wait(2)
+            self.app._key_jog_stop()
+        self.doCleanups()
+        self.wait(1.6)
+        self.assertLess(self.app._shown("Z"), 0.9)
+        self.assertEqual(self.status()["z_run"], start)
+
     def test_zr_restart(self):
         start = self.status().get("z_run")
         self.app._zr_move_to("Z", 1.2, "ABS")          # ordinary moves are no restart
@@ -312,11 +485,11 @@ class StopsAndFaults(Window):
 
         # The counter starts again at 0 and a step still comes from the old height.
         self.app.api.call("setZero", axis="z", value=0)
-        self.app._remote_step("axis/rel", {"axis": "Z", "delta": 0.01}, self.app.stops)
+        self.app._remote_step("axis/rel", {"axis": "Z", "delta": 0.01}, self.app._stop_gen)
         self.wait(1.5)
         self.assertLess(self.app._shown("Z"), 0.1)
         now = self.status()
-        self.assertNotEqual(now["z_run"], start)
+        self.assertNotEqual(now.get("z_run"), start)
         self.assertEqual(now["remote_axes"], ["X", "Y"])
         self.assertFalse(self.app.remote["Z/R"].get())                       # the switch in the window too
 

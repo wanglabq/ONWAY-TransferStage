@@ -93,6 +93,7 @@ REMOTE_MAX_STEP = {"X": 3.0, "Y": 3.0, "Z": 0.05, "R": 2.0}
 REMOTE_MAX_DOWN_MM = 0.01
 REMOTE_ZR_GAP_S = 0.4         # the MCC-4 stopped answering after many moves in a short time
 REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
+ZR_LOST_S = 2.0               # Z/R not readable for longer: its controller may have restarted
 
 # ---------------------------------------------------------------------------
 # Z / R (MCC-4)
@@ -370,6 +371,22 @@ class MqttPublisher:
             pass
 
 
+class MovesNotedApi(StageApi):
+    """Notes when each axis was last told to move, by hand or not. inf = being told right now."""
+    def call(self, cmd, timeout=5.0, **args):
+        if cmd not in ("moveTo", "moveBy", "hold"):
+            return super().call(cmd, timeout, **args)
+        self.told[args["axis"]] = math.inf
+        try:
+            return super().call(cmd, timeout, **args)
+        finally:
+            self.told[args["axis"]] = time.monotonic()
+
+    def __init__(self, *args, **kwargs):
+        self.told = dict.fromkeys("xyzr", 0.0)
+        super().__init__(*args, **kwargs)
+
+
 class PearlStageGUI(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -398,12 +415,16 @@ class PearlStageGUI(tk.Tk):
         self._log_lines = queue.Queue()
         self._run = f"{time.time():.3f}"         # tells the recorder about a restart
         self._z_run = self._run                  # changes too when the Z/R controller restarts: heights before it are void
-        self.stops = 0                           # every Stop; a remote step asked for before it is refused
+        self.stops = 0                           # every Stop, for other programs
+        self._stop_gen = 0                       # Stops and releases; a remote step asked for before one is refused
+        self._step_lock = threading.Lock()       # held while a remote step is sent. The window never waits for it
         self._inputs, self._input_n = deque(maxlen=1000), 0
         self._input_lock = threading.Lock()
         self._pos_pulse = {"X": 0, "Y": 0, "Z": 0, "R": 0}
         self._busy = {"X": False, "Y": False, "Z": False, "R": False}
         self._read_ok = {"X": False, "Y": False, "Z": False, "R": False}   # the last read of the axis worked
+        self._read_t = {"X": 0.0, "Y": 0.0, "Z": 0.0, "R": 0.0}   # when the last good read was asked for
+        self._read_lock = threading.Lock()     # these four change together
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
         self._zr_steps, self._zr_wait = {}, set()   # steps not sent yet; axes that sent one just now
@@ -419,7 +440,7 @@ class PearlStageGUI(tk.Tk):
         self._remote_asked = queue.Queue()          # steps from other programs, run by the window's own thread
         self.api_state = {}
         self.mqtt, self._mqtt_t = None, 0.0
-        self._key_jog, self._jog_restore = False, {}
+        self._key_jog, self._jog_restore, self._jog_speed = False, {}, 0.0
 
         # ---- Window ----
         self.title(self.cfg["title"])
@@ -484,7 +505,7 @@ class PearlStageGUI(tk.Tk):
         try:
             node = find_node(self.cfg["node"])
             bridge = os.path.join(self.cfg["api_dir"], "bin", "stage-bridge.js")
-            api = StageApi(node, bridge, on_event=self._on_api_event)
+            api = MovesNotedApi(node, bridge, on_event=self._on_api_event)
             spec = {}
             for ax in ("X", "Y"):
                 if not self.active[ax]:
@@ -1307,6 +1328,7 @@ class PearlStageGUI(tk.Tk):
                     self._report(f"Stop {ax}", e)
 
     def _release_xy(self):
+        self._count_stop(release=True)
         self._note("X/Y", "release", "X/Y released (stops)")
         self._stop_xy()
 
@@ -1319,7 +1341,13 @@ class PearlStageGUI(tk.Tk):
 
     # ---- steps asked for by another program (/api/v1/command) ----
     def _on_remote(self, pair):
-        on = self._remote_on[pair] = bool(self.remote[pair].get())
+        with self._input_lock:
+            on = bool(self.remote[pair].get())
+            if on and pair == "Z/R" and self._z_run != self._run and time.time() - float(self._z_run) < 1:
+                on = False             # clicked before a restart of the controller could be seen
+            self._remote_on[pair] = on
+        if not on:
+            self.remote[pair].set(False)
         self._note(pair, "setting", f"Remote {pair} {'on' if on else 'off'}")
         self.log(f"[REMOTE] {pair} {'on: another program may step them' if on else 'off'}")
 
@@ -1329,19 +1357,25 @@ class PearlStageGUI(tk.Tk):
                 self.remote[pair].set(False)
                 self._on_remote(pair)
 
-    def _count_stop(self):
-        """Before every Stop: remote steps asked for until now are refused."""
+    def _count_stop(self, release=False):
+        """Before every Stop or release: remote steps asked for until now are refused."""
         with self._input_lock:
-            self.stops += 1
+            self._stop_gen += 1
+            self.stops += not release
 
     def _unread(self) -> str:
-        """The connected axes that cannot be read now, or ''."""
-        return " and ".join(ax for ax, ok in self._read_ok.items() if self.conn[ax] and not ok)
+        """The axes in use that cannot be read now, or ''."""
+        return " and ".join(ax for ax, ok in self._read_ok.items() if self.active[ax] and not (ok and self.conn[ax]))
+
+    def _moving(self, ax) -> bool:
+        """Seen moving, or told to move after the last read was asked for."""
+        return self._busy[ax] or bool(self.api) and self.api.told[ax.lower()] >= self._read_t[ax]
 
     def _zr_restarted(self):
         """The Z/R controller may count from another zero now. Any thread; update_positions repaints the switch."""
-        self._z_run = f"{time.time():.3f}"
-        self._remote_on["Z/R"] = False
+        with self._input_lock:
+            self._z_run = f"{time.time():.3f}"
+            self._remote_on["Z/R"] = False
         self._count_stop()
 
     def _remote_axes(self) -> list:
@@ -1350,14 +1384,16 @@ class PearlStageGUI(tk.Tk):
     def _remote_status(self) -> dict:
         """Readout and limits as shown in this window, in mm (R in degrees)."""
         data, limits = {}, {}
-        for ax in ("X", "Y", "Z", "R"):
-            data[f"{ax}_position"], data[f"{ax}_busy"] = self._shown(ax), bool(self._busy[ax])
+        with self._read_lock:
+            ok = self._contact and not self._unread()
+            for ax in ("X", "Y", "Z", "R"):
+                data[f"{ax}_position"], data[f"{ax}_busy"] = self._shown(ax), self._moving(ax)
         for ax in ZR_AXES:
             limits[ax] = list(self.cfg["zr"][ax]["limits"])
         for ax in ("X", "Y"):
             pulses = self.cfg.get(f"limits_{ax.lower()}")
             limits[ax] = sorted(round(self._sign(ax) * p * self.pulse_mm[ax], 4) for p in pulses) if pulses else None
-        return dict(ok=self._contact and not self._unread(), device_id="onway_transfer_stage_pearl",
+        return dict(ok=ok, device_id="onway_transfer_stage_pearl",
                     timestamp=time.time(), run=self._run, z_run=self._z_run, stops=self.stops,
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
@@ -1368,11 +1404,19 @@ class PearlStageGUI(tk.Tk):
         if command == "stop_all" or command == "axis/stop":       # at once, and also when remote is off
             self._note("", "stop", "Stop (remote)")
             error = self.stop_all()
+            # The window may have been sending a step just then: once more, behind it.
+            if self._step_lock.acquire(timeout=1.0):
+                try:
+                    error = self._send_stop()
+                finally:
+                    self._step_lock.release()
+            else:
+                error = "a step is still being sent, it may move before it is stopped"
             return (502 if error else 200), dict(ok=not error, accepted=not error, command=command, error=error)
         if command not in ("axis/rel", "axis/abs"):
             return 404, dict(ok=False, accepted=False, command=command, error="unknown command")
         # taken: by the window to make the step, or by this thread to drop it, whoever comes first
-        ask = dict(command=command, body=body, stops=self.stops, done=threading.Event(), taken=threading.Lock(), reply=None)
+        ask = dict(command=command, body=body, gen=self._stop_gen, done=threading.Event(), taken=threading.Lock(), reply=None)
         self._remote_asked.put(ask)
         if not ask["done"].wait(REMOTE_WAIT_S):
             why = ("the stage window is busy, step dropped" if ask["taken"].acquire(blocking=False)
@@ -1387,7 +1431,7 @@ class PearlStageGUI(tk.Tk):
                 ask = self._remote_asked.get_nowait()
                 if ask["taken"].acquire(blocking=False):
                     try:
-                        ask["reply"] = self._remote_step(ask["command"], ask["body"], ask["stops"])
+                        ask["reply"] = self._remote_step(ask["command"], ask["body"], ask["gen"])
                     except Exception as e:
                         ask["reply"] = str(e) or type(e).__name__
                     ask["done"].set()
@@ -1396,8 +1440,8 @@ class PearlStageGUI(tk.Tk):
         if not self._closing.is_set():
             self.after(20, self._drain_remote)
 
-    def _remote_step(self, command, body, stops) -> str:
-        """Start one step. stops: the count when it was asked for. Returns why not, or ''."""
+    def _remote_step(self, command, body, gen) -> str:
+        """Start one step. gen: _stop_gen when it was asked for. Returns why not, or ''."""
         ax, key = body.get("axis"), "delta" if command == "axis/rel" else "position"
         value, unit = body.get(key), "deg" if body.get("axis") == "R" else "mm"
         if ax not in REMOTE_MAX_STEP:
@@ -1408,14 +1452,14 @@ class PearlStageGUI(tk.Tk):
             return f"Remote {'Z/R' if ax in ZR_AXES else 'X/Y'} is off in the stage window"
         if self._is_locked() or self._auto_zeroing.is_set():
             return "the stage is locked or Auto Zero is running"
-        here, unread = self._shown(ax), self._unread()
+        with self._read_lock:
+            here, unread, moving = self._shown(ax), self._unread(), [a for a in REMOTE_MAX_STEP if self._moving(a)]
         if unread:
             return f"{unread} cannot be read: no remote steps until that works again"
         if here is None or not self._contact:
             return f"{ax} is not connected"
         if ax not in ZR_AXES and (not self._xy_known[ax] or not self.cfg.get(f"limits_{ax.lower()}")):
             return f"the position of {ax} is not confirmed: run Auto Zero"
-        moving = [a for a in REMOTE_MAX_STEP if self._busy[a]]
         if moving:
             return f"{' and '.join(moving)} still moving"
         step = value if key == "delta" else value - here
@@ -1430,28 +1474,33 @@ class PearlStageGUI(tk.Tk):
             return f"outside the travel limits of {ax} ({lo:g} to {hi:g} {unit})"
         if ax in ZR_AXES and (time.monotonic() - self._remote_zr_t < REMOTE_ZR_GAP_S or ax in self._zr_wait):
             return "too soon after the last step of Z or R"
-        if self.stops != stops:
-            return "stopped before the step was made"
         text = self._xy_text(step) if ax not in ZR_AXES else f"{step:+.4f} {ZR_UNIT[ax]}"
-        self._note(ax, "step", f"{ax} step {text} (remote)", step, ZR_UNIT.get(ax, "mm"))
+        if not self._step_lock.acquire(blocking=False):              # a Stop is being sent
+            return "stopped before the step was made"
         try:
-            if ax in ZR_AXES:
-                self._remote_zr_t = time.monotonic()
-                self.api.move_to(ax.lower(), round((here + step) * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
-            else:
-                self.api.move_by(ax.lower(), round(step * self._sign(ax) / size) * size)
-            self._busy[ax], error = True, ""         # until the next read says otherwise
-        except StageError as e:
-            self._report(f"Remote step {ax}", e)
-            error = str(e)
-        if self.stops != stops:        # that Stop may have come before the step: once more
-            error = "stopped during the step"
+            if self._stop_gen != gen:
+                return "stopped before the step was made"
+            self._note(ax, "step", f"{ax} step {text} (remote)", step, ZR_UNIT.get(ax, "mm"))
+            error = ""
             try:
-                self.api.stop(ax.lower())
+                if ax in ZR_AXES:
+                    self._remote_zr_t = time.monotonic()
+                    self.api.move_to(ax.lower(), round((here + step) * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
+                else:
+                    self.api.move_by(ax.lower(), round(step * self._sign(ax) / size) * size)
             except StageError as e:
-                self._report(f"Stop {ax}", e)
-                error += f", and stopping {ax} again failed: {e}"
-        return error
+                self._report(f"Remote step {ax}", e)
+                error = str(e)
+            if self._stop_gen != gen:                # that Stop may have come before the step: once more
+                error = "stopped during the step"
+                try:
+                    self.api.stop(ax.lower())
+                except StageError as e:
+                    self._report(f"Stop {ax}", e)
+                    error += f", and stopping {ax} again failed: {e}"
+            return error
+        finally:
+            self._step_lock.release()
 
     # ---- XY speed (calibrated SRC-101A levels) ----
     def _init_speed_range(self):
@@ -1599,17 +1648,20 @@ class PearlStageGUI(tk.Tk):
         self._count_stop()
         self._goto_stop.set()
         self._zr_steps.clear()
-        error = ""
+        error = self._send_stop()
+        self.log("[STOP] all axes")
+        return error
+
+    def _send_stop(self) -> str:
         if self.api and any(self.conn.values()):
             try:
                 self.api.stop()
                 if any(self.conn[ax] and not self._read_ok[ax] for ax in ZR_AXES):   # the API passes over it
-                    error = "the Z/R controller does not answer, it may still move"
+                    return "the Z/R controller does not answer, it may still move"
             except StageError as e:
                 self._report("Stop", e)
-                error = str(e)
-        self.log("[STOP] all axes")
-        return error
+                return str(e)
+        return ""
 
     # ------------------------------------------------------------------
     # Z / R motion (MCC-4)
@@ -1680,6 +1732,7 @@ class PearlStageGUI(tk.Tk):
             self._report(f"Jog {ax}", e)
 
     def _zr_release(self, ax):
+        self._count_stop(release=True)
         self._note(ax, "release", f"{ax} released (stops)")
         self._zr_stop(ax)
 
@@ -1888,6 +1941,7 @@ class PearlStageGUI(tk.Tk):
                    direction * speed, "mm/s")
         self._key_jog = True   # before the calls: letting go must send Stop even if one gets no answer
         self._zr_steps.pop("Z", None)
+        self._jog_speed = speed
         try:
             self._jog_restore = dict(self._motion.get("Z") or {})
             self.api.set_motion("z", speed, accel)
@@ -1900,6 +1954,7 @@ class PearlStageGUI(tk.Tk):
         if not self._key_jog:
             return
         self._key_jog = False
+        self._count_stop(release=True)
         self._note("Z", "release", "Z released (keyboard, stops)")
         self._zr_stop("Z")
         r = self._jog_restore
@@ -1912,11 +1967,11 @@ class PearlStageGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Polling and display
     # ------------------------------------------------------------------
-    def _check_jump(self, ax, new: float, seconds: float):
+    def _check_jump(self, ax, new: float):
         """Z or R further off than it can go in that time, plus one remote step: its counter was reset."""
-        z, old = self.cfg["zr"][ax], self._zr_pos(ax)
-        speed = max((self._motion.get(ax) or {}).get("speed") or z["speed"], z["jog_slow"])
-        if abs(new - old) <= REMOTE_MAX_STEP[ax] + 2 * speed * seconds:
+        old, seconds = self._zr_pos(ax), time.monotonic() - self._read_t[ax] if self._moving(ax) else 0
+        speed = max((self._motion.get(ax) or {}).get("speed") or self.cfg["zr"][ax]["speed"], self._jog_speed if ax == "Z" else 0)
+        if not self._read_t[ax] or abs(new - old) <= REMOTE_MAX_STEP[ax] + 2 * speed * seconds:
             return
         was_on = self._remote_on["Z/R"]
         self._zr_restarted()
@@ -1926,43 +1981,54 @@ class PearlStageGUI(tk.Tk):
         self._set_status(f"{ax}: the readout jumped. Check the position before moving.")
         self.log(f"[POSITION] {ax} jumped from {old:+.4f} to {new:+.4f} {ZR_UNIT[ax]}: controller restarted?")
 
+    def _publish_read(self, t, good):
+        """good: the axes that could be read, asked for at t. All others count as not readable."""
+        with self._read_lock:
+            for ax in self._read_ok:
+                self._read_ok[ax] = ax in good
+                if ax in good:
+                    self._pos_pulse[ax], self._busy[ax] = good[ax]["position"], bool(good[ax].get("busy"))
+                    self._read_t[ax] = t
+
     def _poll_positions(self):
-        failures, read_t = 0, {}
+        failures, lost_t = 0, None                     # lost_t: since when Z or R cannot be read
         while not self._closing.is_set():
             while self._resend_speed:
                 self._apply_speed(self._resend_speed.pop())
             if self.api and any(self.conn.values()):
+                t, good = time.monotonic(), {}
                 try:
-                    t = time.monotonic()
-                    for name, st in self.api.positions().items():
-                        ax = name.upper()
-                        if "position" not in st:
-                            self._read_ok[ax] = False
-                        else:
-                            if ax in ZR_AXES:
-                                if ax in read_t:
-                                    self._check_jump(ax, st["position"] / ZR_PULSES_PER_UNIT, time.monotonic() - read_t[ax])
-                                read_t[ax] = t
-                            self._pos_pulse[ax] = st["position"]
-                            self._busy[ax] = bool(st.get("busy"))
-                            self._read_ok[ax] = True
-                            if ax in ("X", "Y"):
-                                self._track_xy(ax, st)
-                                at_end = bool(st.get("strokeEnd")) and not self._xy_known[ax]
-                                if at_end and not self._xy_at_end[ax] and not self._auto_zeroing.is_set():
-                                    self._set_status(f"{ax}: end of travel reached, stopped by the controller.")
-                                    self.log(f"[POSITION] {ax} reached the end of its travel")
-                                self._xy_at_end[ax] = at_end
-                            if ax in ZR_AXES and not st.get("busy"):
-                                self._zr_gui_move[ax] = False
+                    good = {name.upper(): st for name, st in self.api.positions().items() if "position" in st}
+                    for ax in ZR_AXES:
+                        if ax in good:
+                            self._check_jump(ax, good[ax]["position"] / ZR_PULSES_PER_UNIT)
+                    self._publish_read(t, good)
+                    for ax, st in good.items():
+                        if ax in ("X", "Y"):
+                            self._track_xy(ax, st)
+                            at_end = bool(st.get("strokeEnd")) and not self._xy_known[ax]
+                            if at_end and not self._xy_at_end[ax] and not self._auto_zeroing.is_set():
+                                self._set_status(f"{ax}: end of travel reached, stopped by the controller.")
+                                self.log(f"[POSITION] {ax} reached the end of its travel")
+                            self._xy_at_end[ax] = at_end
+                        elif not st.get("busy"):
+                            self._zr_gui_move[ax] = False
                     failures = 0
                     self._contact = True
                 except StageError:
-                    self._read_ok.update(dict.fromkeys(self._read_ok, False))
+                    self._publish_read(t, good)
                     failures += 1
                     if failures == 20:
                         self._contact = False
                         self._set_status("Lost contact with the stage API. Restart the program.")
+                if all(ax in good or not self.conn[ax] for ax in ZR_AXES):
+                    lost_t = None
+                elif lost_t is None:
+                    lost_t = time.monotonic()
+                elif time.monotonic() - lost_t > ZR_LOST_S:
+                    lost_t = math.inf                  # once
+                    self._zr_restarted()
+                    self.log(f"[POSITION] Z/R could not be read for {ZR_LOST_S:g} s: check the height")
             self._closing.wait(POLL_INTERVAL_S)
 
     def _publish_state(self, x_mm, y_mm):

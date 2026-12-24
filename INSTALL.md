@@ -85,9 +85,9 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
   time, inside the travel limits. One step is at most 3 mm (X, Y), 2 degrees (R), 0.05 mm up or 0.01 mm down (Z).
   X and Y also need a confirmed position. Lock and every Stop button switch both off; `stop_all` leaves them on.
   In the status, `stops` counts every Stop: a step asked for before one is refused, and a program should end its run when
-  the number changes. `z_run` changes at every start and when the Z/R controller restarts or its readout jumps: Remote Z/R
-  goes off, and heights noted before are void. A position is `null` and `ok` false while an axis cannot be read; no axis
-  takes a step then. `stop_all` answers 502 with `error` when a Stop was not confirmed: use Stop All in the window.
+  the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps or it cannot
+  be read for 2 s: Remote Z/R goes off, and heights noted before are void. A position is `null` and `ok` false while an
+  axis cannot be read or did not connect; no axis takes a step then (`[ZR] enabled = false` if there is none). `stop_all` answers 502 with `error` when a Stop was not confirmed: use Stop All in the window.
 
 ## 5. Check the installation without hardware (optional)
 
