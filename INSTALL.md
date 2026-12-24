@@ -83,6 +83,8 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
   `position`, `stop_all`; same paths as the Transfer Star API. Every POST needs the header `X-Universal-Control: 1`.
   X and Y move only while **Remote X/Y** is on in the window, Z and R only while **Remote Z/R** is on. One axis at a
   time, inside the travel limits. One step is at most 3 mm (X, Y), 2 degrees (R), 0.05 mm up or 0.01 mm down (Z).
+  `xy/speed` with `{"speed": 0.5}` (mm/s) sets the speed of X and Y as the Speed boxes do, while Remote X/Y is on and both
+  rest; `xy_speed` in the status shows it (`set` is `null` if a controller did not take it) and the possible `range`.
   X and Y also need a confirmed position. Lock and every Stop button switch both off; `stop_all` leaves them on.
   In the status, `stops` counts every Stop: a step asked for before one is refused, and a program should end its run when
   the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps or it cannot

@@ -24,6 +24,7 @@ Recorder/PearlRecorder.py.
 of the Transfer Star API. It works only while "Remote X/Y" or "Remote Z/R" is on;
 both are off at every start, and Lock and every Stop button switch them off again.
 A Stop sent by a program leaves them on; it counts up "stops" in /api/v1/status.
+xy/speed {"speed": mm/s} sets the speed of X and Y, as the Speed boxes do.
 
 The window follows the Transfer Star control panel (ui_theme.py).
 
@@ -392,6 +393,7 @@ class PearlStageGUI(tk.Tk):
         super().__init__()
         self.cfg = load_config(CONFIG_PATH)
         self._resend_speed = set()
+        self._speed_bad = set()                # axes that did not take their speed
         try:
             self.levels = load_speed_calibration(os.path.join(BASE_DIR, SPEED_CAL_FILE))
         except Exception as e:  # a broken file must not hide the stages: fall back to level 24
@@ -1397,6 +1399,7 @@ class PearlStageGUI(tk.Tk):
                     timestamp=time.time(), run=self._run, z_run=self._z_run, stops=self.stops,
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
+                    xy_speed=dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range) if self.speed_range else None,
                     data=data, limits=limits, unknown=[ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]])
 
     def _remote_command(self, command: str, body: dict):
@@ -1413,14 +1416,15 @@ class PearlStageGUI(tk.Tk):
             else:
                 error = "a step is still being sent, it may move before it is stopped"
             return (502 if error else 200), dict(ok=not error, accepted=not error, command=command, error=error)
-        if command not in ("axis/rel", "axis/abs"):
+        if command not in ("axis/rel", "axis/abs", "xy/speed"):
             return 404, dict(ok=False, accepted=False, command=command, error="unknown command")
         # taken: by the window to make the step, or by this thread to drop it, whoever comes first
         ask = dict(command=command, body=body, gen=self._stop_gen, done=threading.Event(), taken=threading.Lock(), reply=None)
         self._remote_asked.put(ask)
         if not ask["done"].wait(REMOTE_WAIT_S):
-            why = ("the stage window is busy, step dropped" if ask["taken"].acquire(blocking=False)
-                   else "the step is not confirmed, it may still move")
+            what, then = ("speed", "change") if command == "xy/speed" else ("step", "move")
+            why = (f"the stage window is busy, {what} dropped" if ask["taken"].acquire(blocking=False)
+                   else f"the {what} is not confirmed, it may still {then}")
             return 503, dict(ok=False, accepted=False, command=command, error=why)
         error = ask["reply"]
         return (200 if not error else 409), dict(ok=not error, accepted=not error, command=command, error=error or "")
@@ -1431,7 +1435,8 @@ class PearlStageGUI(tk.Tk):
                 ask = self._remote_asked.get_nowait()
                 if ask["taken"].acquire(blocking=False):
                     try:
-                        ask["reply"] = self._remote_step(ask["command"], ask["body"], ask["gen"])
+                        ask["reply"] = (self._remote_speed(ask["body"]) if ask["command"] == "xy/speed"
+                                        else self._remote_step(ask["command"], ask["body"], ask["gen"]))
                     except Exception as e:
                         ask["reply"] = str(e) or type(e).__name__
                     ask["done"].set()
@@ -1502,6 +1507,28 @@ class PearlStageGUI(tk.Tk):
         finally:
             self._step_lock.release()
 
+    def _remote_speed(self, body) -> str:
+        """Set the speed of X and Y, as a click on a Speed box does. Returns why not, or ''."""
+        value = body.get("speed")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return "speed must be a number, in mm/s"
+        if "X" not in self._remote_axes():
+            return "Remote X/Y is off in the stage window"
+        if self._is_locked() or self._auto_zeroing.is_set():
+            return "the stage is locked or Auto Zero is running"
+        if not (self.conn["X"] and self.conn["Y"]):
+            return "X or Y is not connected"
+        if not self.speed_range:
+            return f"X/Y speed is fixed (no {SPEED_CAL_FILE})"
+        lo, hi = self.speed_range
+        if not lo <= value <= hi:
+            return f"X/Y speed must be {lo:.3f} to {hi:.3f} mm/s"
+        with self._read_lock:
+            moving = [a for a in REMOTE_MAX_STEP if self._moving(a)]
+        if moving:                                       # setting it holds the window up for a moment: not while the stamp moves
+            return f"{' and '.join(moving)} still moving"
+        return self._set_xy_speed(value)
+
     # ---- XY speed (calibrated SRC-101A levels) ----
     def _init_speed_range(self):
         lo, hi = 0.0, float("inf")
@@ -1519,14 +1546,23 @@ class PearlStageGUI(tk.Tk):
                 table = self.levels.get("x") or next(iter(self.levels.values()))
                 self.speed_mm = min(hi, max(lo, table[MOVE_SPEED]["speed"] * self.pulse_mm["X"]))
 
-    def _apply_speed(self, ax: str):
+    def _apply_speed(self, ax: str) -> str:
+        """Returns what went wrong, or ''."""
+        value = self.speed_mm
         try:
             if self.speed_range:
-                self._applied[ax] = self.api.speed_mm(ax.lower(), self.speed_mm)
+                self._applied[ax] = self.api.speed_mm(ax.lower(), value)
             else:
                 self._applied[ax] = self.api.speed(ax.lower(), MOVE_SPEED)
         except StageError as e:
             self._report(f"Speed {ax}", e)
+            self._speed_bad.add(ax)
+            return f"{ax}: {e}"
+        if self.speed_mm != value:             # changed meanwhile, by the window or after a reconnect
+            self._resend_speed.add(ax)
+        else:
+            self._speed_bad.discard(ax)
+        return ""
 
     def _show_speed(self):
         """The real speed of each axis, and the box of the requested one."""
@@ -1550,19 +1586,19 @@ class PearlStageGUI(tk.Tk):
             return self._set_status(f"X/Y speed must be {lo:.3f} to {hi:.3f} mm/s.")
         self._set_xy_speed(value)
 
-    def _set_xy_speed(self, value: float):
-        """One speed for both axes; each runs at its closest controller level."""
+    def _set_xy_speed(self, value: float) -> str:
+        """One speed for both axes; each runs at its closest controller level. Returns what went wrong, or ''."""
         if self._xy_blocked():
-            return
+            return "the stage is locked or Auto Zero is running"
         self._note("X/Y", "speed", f"X/Y speed {value:g} mm/s", value, "mm/s")
+        self._speed_bad.update(ax for ax in ("X", "Y") if self.conn[ax])      # until each has taken it
         self.speed_mm = value
-        for ax in ("X", "Y"):
-            if self.conn[ax]:
-                self._apply_speed(ax)
+        errors = [e for e in (self._apply_speed(ax) for ax in ("X", "Y") if self.conn[ax]) if e]
         self._show_speed()
         self.log("[SPEED] " + ", ".join(f"{ax} {a['mmPerSec']:.3f} mm/s (level {a['level']})"
                                         for ax, a in sorted(self._applied.items()) if a and a.get("mmPerSec")))
         save_config_value(CONFIG_PATH, "Motion", "speed_mm_s", f"{self.speed_mm:.4f}")
+        return "; ".join(errors)
 
     # ---- Auto Zero (XY only) ----
     def _set_status(self, text: str):

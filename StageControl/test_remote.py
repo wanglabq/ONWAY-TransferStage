@@ -173,6 +173,7 @@ class RemoteSteps(Window):
             time.sleep(0.45)
             self.assertEqual(self.step(axis, delta), (200, {"ok": True, "accepted": True, "command": "axis/rel", "error": ""}))
             self.still()
+            time.sleep(0.3)                            # within its tolerance the API says "at rest" one read before the end
             self.assertAlmostEqual(self.web("status")[1]["data"][f"{axis}_position"] - before, delta, places=4)
         self.app._remote_zr_t = time.monotonic()
         self.assertIn("too soon", self.step("Z", 0.001)[1]["error"])
@@ -335,6 +336,79 @@ class StopsAndFaults(Window):
             self.assertEqual(now["stops"], before + 1)
         lock()                                         # unlock is not a Stop
         self.assertEqual(self.status()["stops"], before + 1)
+
+    def test_speed(self):
+        speed = lambda v: self.web("command/xy/speed", {"speed": v})
+        lo, hi = self.status()["xy_speed"]["range"]
+        for v in (0.25, 1.0, 0.5):
+            before = self.status()["data"]
+            self.assertEqual(speed(v)[0], 200)
+            now = self.status()
+            self.assertEqual(now["xy_speed"]["set"], v)
+            self.assertEqual({a: now["data"][f"{a}_position"] for a in "XYZR"}, {a: before[f"{a}_position"] for a in "XYZR"})      # nothing moves
+            for ax in "XY":
+                self.assertAlmostEqual(self.app._applied[ax]["mmPerSec"], v, delta=0.12 * v)
+            self.assertTrue(self.app.speed_boxes[v]["bg"] == ps.ui.ACTIVE_BG)                # seen in the window, and kept
+            self.assertEqual(ps.load_config(ps.CONFIG_PATH)["speed_mm_s"], v)
+            self.assertEqual(self.step("X", 1.0 if v != 1.0 else -1.0)[0], 200)
+            self.assertIn("still moving", speed(0.75)[1]["error"])
+            self.still()
+            self.assertAlmostEqual(self.status()["data"]["X_position"] - before["X_position"], 1.0 if v != 1.0 else -1.0, places=3)
+        self.assertTrue(any(e["axis"] == "X/Y" and e["action"] == "speed" and e["value"] == 0.5 for e in self.app._inputs))
+
+        for v, why in ((None, "number"), ("1", "number"), (True, "number"), (0, "must be"), (-0.5, "must be"), (hi + 0.1, "must be"), (float("nan"), "number")):
+            code, answer = speed(v)
+            self.assertEqual(code, 409, v)
+            self.assertIn(why, answer["error"])
+        self.remote(False)
+        self.assertIn("Remote X/Y is off", speed(1.0)[1]["error"])                       # Remote Z/R alone is not enough
+        self.app._toggle_lock()
+        self.remote(True)
+        self.assertIn("locked", speed(1.0)[1]["error"])
+        self.app._toggle_lock()
+        self.assertEqual(self.status()["xy_speed"]["set"], 0.5)
+
+        self.app._zr_hold("Z", 1)                      # the window must see the release
+        self.wait(0.3)
+        self.assertIn("Z still moving", self.web("command/xy/speed", {"speed": 1.0})[1]["error"])
+        self.app._zr_release("Z")
+        self.wait(0.3)
+        self.still()
+
+        shown = []
+
+        def watched(real, ax, v):
+            shown.append(self.app._remote_status()["xy_speed"]["set"])
+            return real(ax, v)
+        self.remote(True)
+        self.fault("speed_mm", watched)
+        self.assertEqual(speed(0.75)[0], 200)
+        self.assertEqual(shown, [None, None])          # not shown before both have it
+        self.doCleanups()
+
+        def slow(real, ax, v):
+            time.sleep(0.3)
+            return real(ax, v)
+        self.fault("speed_mm", slow)
+        with mock.patch.object(ps, "REMOTE_WAIT_S", 0.3):
+            code, answer = speed(0.5)
+        self.assertEqual((code, answer["error"]), (503, "the speed is not confirmed, it may still change"))
+        self.wait(0.8)
+        self.doCleanups()
+        self.assertEqual(self.status()["xy_speed"]["set"], 0.5)
+
+        def broken(real, ax, v):
+            if ax == "y":
+                raise ps.StageError("no reply to speed")
+            return real(ax, v)
+        self.remote(True)
+        self.fault("speed_mm", broken)
+        code, answer = speed(1.0)
+        self.assertEqual((code, answer["ok"], self.status()["xy_speed"]["set"]), (409, False, None))      # not "1.0"
+        self.assertIn("no reply to speed", answer["error"])
+        self.doCleanups()
+        self.assertEqual(speed(0.5)[0], 200)
+        self.assertEqual(self.status()["xy_speed"]["set"], 0.5)
 
     def test_stop_that_failed_says_so(self):
         def broken(real, *args):
