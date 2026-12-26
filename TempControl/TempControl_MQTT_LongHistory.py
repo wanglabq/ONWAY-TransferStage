@@ -91,7 +91,8 @@ data_store = {
     "Temperature": None, "SetTemperature": None, "Power": None, "PowerLimit": None,
     "Segment": None, "SegmentLeft": None, "P": None, "I": None, "D": None,
     "Cycle": None, "Correction": None, "Filter": None, "OvertempAlarm": None,
-    "manual_override": False
+    "manual_override": False,
+    "ReadAt": None      # Unix time of the last temperature that was really read
 }
 last_param_values = {k: None for k in ("P", "I", "D", "Cycle", "Correction", "Filter", "OvertempAlarm")}
 
@@ -141,6 +142,7 @@ def update_modbus_values_loop(app_ref):
     global stop_threads
     try:
         while not stop_threads and app_ref.running:
+            read_at = round(time.time(), 3)
             temp = read_register(client, 18504)
             power = read_register(client, 2036)
             new_params = {
@@ -153,6 +155,8 @@ def update_modbus_values_loop(app_ref):
                 "OvertempAlarm": read_register(client, 2490),
             }
             data_store.update(Temperature=temp, Power=power, **new_params)
+            if temp is not None:
+                data_store["ReadAt"] = read_at
 
             if app_ref.data_save_var.get() and temp is not None and power is not None:
                 _log_csv("TEMP_LOG", ["Timestamp","Date","Time","Temperature","Power"], [temp, power], app_ref.log_dir.get())
