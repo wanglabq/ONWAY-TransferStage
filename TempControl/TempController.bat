@@ -1,4 +1,4 @@
 @echo off
-cd /d "C:\Users\WangLabAdmin\Desktop\Pearl_copy\Temp"
-".venv\Scripts\python.exe" "TempControl(Test).py"
+cd /d "%~dp0"
+py -3.13 "TempControl_MQTT_LongHistory.py"
 pause

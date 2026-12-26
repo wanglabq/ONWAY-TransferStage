@@ -1,0 +1,10 @@
+# Machine-specific settings and local environments
+StageControl/config.ini
+StageControl/xy_position.json*
+StageControl/logs/
+Recorder/recorder.ini
+Recorder/rclone.exe
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
