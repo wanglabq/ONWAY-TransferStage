@@ -585,6 +585,9 @@ class PearlStageGUI(tk.Tk):
             self._pos_pulse[axis] = msg["position"]
         elif ev == "fault":
             self._set_status(f"{axis}: lost contact ({msg.get('reason')}). Reconnecting...")
+            self.log(f"[API] {axis} lost contact: {msg.get('reason')}")
+        elif ev == "stalled":
+            self.log(f"[API] the link program stood still for {msg['ms'] / 1000:.1f} s: this PC is too busy")
         elif ev == "reconnected":
             if axis in ("X", "Y"):
                 self._resend_speed.add(axis)
@@ -2099,6 +2102,7 @@ class PearlStageGUI(tk.Tk):
                     self._read_t[ax] = t
 
     def _poll_positions(self):
+        zr_error = mistake = ""                        # why Z or R could not be read; X and Y tell it by an event
         failures, lost_t = 0, None                     # lost_t: since when Z or R cannot be read
         old_api = False
         while not self._closing.is_set():
@@ -2107,7 +2111,12 @@ class PearlStageGUI(tk.Tk):
             if self.api and any(self.conn.values()):
                 t, good = time.monotonic(), {}
                 try:
-                    good = {name.upper(): st for name, st in self.api.positions().items() if "position" in st}
+                    answer = self.api.positions()
+                    good = {name.upper(): st for name, st in answer.items() if "position" in st}
+                    errors = [st["error"] for name, st in answer.items() if name in ("z", "r") and "position" not in st and st.get("error")]
+                    if errors and errors[0] != zr_error and "not running" not in errors[0]:      # that one only follows from another
+                        self.log(f"[API] Z/R cannot be read: {errors[0]}")
+                    zr_error = errors[0] if errors else ""
                     if not old_api and any("speed" in good.get(ax, {}) for ax in ZR_AXES):   # gone since fix/mcc4-hang
                         old_api = True
                         self.log("[API] onway-3-axis-long-range is too old: a Z/R controller that hangs will not come "
@@ -2129,7 +2138,11 @@ class PearlStageGUI(tk.Tk):
                             self._zr_gui_move[ax] = False
                     failures = 0
                     self._contact = True
-                except StageError:
+                except Exception as e:                 # whatever it is, this thread must go on: else the last position stands for ever
+                    good = {}
+                    if not isinstance(e, StageError) and mistake != repr(e):
+                        mistake = repr(e)
+                        self.log(f"[ERR] Reading the positions: {mistake}")
                     self._publish_read(t, good)
                     failures += 1
                     if failures == 20:

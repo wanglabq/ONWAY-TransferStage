@@ -44,7 +44,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-**Pearl needs the branch `fix/mcc4-hang`.** On `feature/transfer-pearl`, one call of the vendor's DLL that never returns blocks Z and R, Stop included, until the program is restarted; X and Y cannot be moved after their position was lost; and Auto Zero fails if half the stroke is more than 1,000,000 counts. The log says so when the older one is in use. On a PC that has it already, with the stage program closed: `git fetch`, then `git switch fix/mcc4-hang`.
+**Pearl needs the branch `fix/mcc4-hang`**, in use there since 24 December 2026. On `feature/transfer-pearl`, one call of the vendor's DLL that never returns blocks Z and R, Stop included, until the program is restarted; X and Y cannot be moved after their position was lost; and Auto Zero fails if half the stroke is more than 1,000,000 counts. The log says so when the older one is in use. On a PC that has it already, with the stage program closed: `git fetch`, then `git switch fix/mcc4-hang`.
 
 `onway-3-axis-long-range` is private: sign in to GitHub with an account in the wanglabq organization when git asks.
 

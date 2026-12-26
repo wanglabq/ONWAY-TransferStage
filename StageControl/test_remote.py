@@ -528,6 +528,23 @@ class StopsAndFaults(Window):
         self.wait(1.5)
         self.assertGreater(time.time() - self.status()["read_at"], 1.4)
 
+    def test_the_log_says_why_a_link_was_lost(self):
+        def said(text):
+            return sum(text in e["text"] for e in self.app._inputs)
+        self.app._on_api_event({"event": "fault", "axis": "x", "reason": "Serial exchange timed out (Q:, 2500 ms)"})
+        self.app._on_api_event({"event": "stalled", "ms": 1430})
+        self.assertEqual((said("X lost contact: Serial exchange timed out (Q:, 2500 ms)"), said("stood still for 1.4 s")), (1, 1))
+        self.fault("positions", lambda real: {**real(), "z": {"error": "MCC-4 did not answer state in 4000 ms"}, "r": {"error": "MCC-4 helper is not running"}})
+        self.wait(1)
+        self.assertEqual((said("Z/R cannot be read: MCC-4 did not answer state in 4000 ms"), said("not running")), (1, 0))
+
+    def test_an_answer_nobody_expected_does_not_end_the_reading(self):
+        self.fault("positions", lambda real: {**real(), "z": {"position": None}})
+        self.wait(0.5)
+        self.assertEqual((self.status()["ok"], self.status()["data"]["Z_position"]), (False, None))
+        self.doCleanups()
+        self.until(lambda: self.status()["ok"], 5)
+
     def test_axis_left_out(self):
         def left_out(real):
             return {ax: st for ax, st in real().items() if ax != "z"}
