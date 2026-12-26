@@ -35,7 +35,7 @@ Clone both repositories **into the same folder** (the GUI looks for the API next
 
 ```powershell
 cd $HOME\Documents\GitHub
-git clone -b Transfer_Pearl_20261221 https://github.com/wanglabq/ONWAY-TransferStage.git
+git clone https://github.com/wanglabq/ONWAY-TransferStage.git
 git clone -b fix/mcc4-hang https://github.com/wanglabq/onway-3-axis-long-range.git
 cd onway-3-axis-long-range
 npm install --no-save serialport@13
@@ -44,7 +44,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-**Pearl needs the branch `fix/mcc4-hang`**, in use there since 24 December 2026. On `feature/transfer-pearl`, one call of the vendor's DLL that never returns blocks Z and R, Stop included, until the program is restarted; X and Y cannot be moved after their position was lost; and Auto Zero fails if half the stroke is more than 1,000,000 counts. The log says so when the older one is in use. On a PC that has it already, with the stage program closed: `git fetch`, then `git switch fix/mcc4-hang`.
+**Pearl needs the branch `fix/mcc4-hang`**, in use there since 24 December 2026, or `feature/pearl-link`, which contains it and waits longer for a busy PC (not tried on Pearl yet). On `feature/transfer-pearl`, one call of the vendor's DLL that never returns blocks Z and R, Stop included, until the program is restarted; X and Y cannot be moved after their position was lost; and Auto Zero fails if half the stroke is more than 1,000,000 counts. The log says so when the older one is in use. On a PC that has it already, with the stage program closed: `git fetch`, then `git switch fix/mcc4-hang`.
 
 `onway-3-axis-long-range` is private: sign in to GitHub with an account in the wanglabq organization when git asks.
 
