@@ -380,6 +380,13 @@ class StopsAndFaults(Window):
         time.sleep(0.32)
         self.assertTrue(self.status()["data"]["Z_busy"])
 
+    def test_a_step_that_a_stop_dropped_says_so(self):
+        """Not "X cannot be read", which would be worth another try."""
+        gen = self.app._stop_gen
+        self.app.stop_all()
+        with mock.patch.dict(self.app._read_ok, X=False):
+            self.assertIn("stopped", self.app._remote_step("axis/rel", {"axis": "Z", "delta": 0.01}, gen))
+
     def test_stop_overtaken_by_the_step(self):
         def late(real, *args):                         # the Stop reaches the controller before the move
             self.app.stop_all()

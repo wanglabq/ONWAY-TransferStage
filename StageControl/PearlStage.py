@@ -1475,6 +1475,8 @@ class PearlStageGUI(tk.Tk):
             return "the stage is locked or Auto Zero is running"
         with self._read_lock:
             here, unread, moving = self._shown(ax), self._unread(), [a for a in REMOTE_MAX_STEP if self._moving(a)]
+        if self._stop_gen != gen:              # first: right after a Stop, X and Y cannot be read for a moment
+            return "stopped before the step was made"
         if unread:
             return f"{unread} cannot be read: no remote steps until that works again"
         if here is None or not self._contact:
