@@ -271,8 +271,10 @@ class StopsAndFaults(Window):
         cls.until(cls("setUp"), lambda: not cls.app._auto_zeroing.is_set() and all(cls.app._xy_known.values()))
 
     def setUp(self):
+        self.until(lambda: all(self.app._read_ok.values()), 10)
         self.app.api.move_to("z", 1.0)
-        self.until(lambda: self.app._shown("Z") == 1.0)
+        self.app.api.move_to("r", 0.0)
+        self.until(lambda: (self.app._shown("Z"), self.app._shown("R")) == (1.0, 0.0))
         self.still()
         self.until(lambda: time.time() - float(self.app._z_run) > 1)         # Remote Z/R stays off right after a restart
         self.remote(True)
