@@ -93,6 +93,7 @@ DEFAULT_LIMIT_MARGIN_MM = 0.3
 REMOTE_MAX_STEP = {"X": 3.0, "Y": 3.0, "Z": 0.05, "R": 2.0}
 REMOTE_MAX_DOWN_MM = 0.01
 REMOTE_ZR_GAP_S = 0.4         # the MCC-4 stopped answering after many moves in a short time
+REMOTE_READ_S = 1.0           # no news from the controllers for longer: a remote step waits for the next reading
 REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
 JUMP_READS = 3                # Z or R somewhere else all at once: only this many reads in a row make it true
 MQTT_GAP_S, MQTT_REPEAT_S = 0.2, 5.0   # at most this often while something changes; again this often when nothing does
@@ -431,6 +432,7 @@ class PearlStageGUI(tk.Tk):
         self._read_ok = {"X": False, "Y": False, "Z": False, "R": False}   # the last read of the axis worked
         self._read_t = {"X": 0.0, "Y": 0.0, "Z": 0.0, "R": 0.0}   # when the last good read was asked for
         self._read_lock = threading.Lock()     # these four change together
+        self._read_done = 0.0                  # when the last reading came in, good or not
         self._read_at = None                   # Unix time of the last read the controllers answered
         self._doubt = {}                       # Z or R -> (reading that is not believed yet, reads in a row, since)
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
@@ -1449,6 +1451,12 @@ class PearlStageGUI(tk.Tk):
         try:
             while True:
                 ask = self._remote_asked.get_nowait()
+                if ask["command"] != "xy/speed" and time.monotonic() - self._read_done > REMOTE_READ_S:
+                    # A controller may be hanging right now, and what is shown may be old. Its next reading tells; without
+                    # one the request ends by itself after REMOTE_WAIT_S, and nothing was sent.
+                    if not ask["taken"].locked():
+                        self._remote_asked.put(ask)
+                    break
                 if ask["taken"].acquire(blocking=False):
                     try:
                         ask["reply"] = (self._remote_speed(ask["body"]) if ask["command"] == "xy/speed"
@@ -2095,6 +2103,7 @@ class PearlStageGUI(tk.Tk):
     def _publish_read(self, t, good):
         """good: the axes that could be read, asked for at t. All others count as not readable."""
         with self._read_lock:
+            self._read_done = time.monotonic()
             if good:
                 self._read_at = round(time.time() - (time.monotonic() - t), 3)
             for ax in self._read_ok:

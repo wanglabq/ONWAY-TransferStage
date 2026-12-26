@@ -88,6 +88,7 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
   `xy/speed` with `{"speed": 0.5}` (mm/s) sets the speed of X and Y as the Speed boxes do, while Remote X/Y is on and both
   rest; `xy_speed` in the status shows it (`set` is `null` if a controller did not take it) and the possible `range`.
   X and Y also need a confirmed position. Lock and every Stop button switch both off; `stop_all` leaves them on.
+  A step asked for while a reading is late waits for it, up to 3 s, and is dropped (503) if none comes.
   In the status, `read_at` is the Unix time at which the controllers last answered, and `auto_zero` is `running`, `done`,
   `stopped`, `needed`, `ok` (not needed) or `off` (X and Y not connected). `stops` counts every Stop: a step asked for before one is refused, and a program should end its run when
   the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps (three reads in a row; a single wrong answer is thrown away and logged) or it cannot

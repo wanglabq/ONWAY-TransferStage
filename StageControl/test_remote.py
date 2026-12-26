@@ -552,6 +552,36 @@ class StopsAndFaults(Window):
         self.doCleanups()
         self.until(lambda: self.status()["ok"], 5)
 
+    def test_a_step_waits_for_a_reading_that_is_late(self):
+        before, sent, real_move = self.status(), [], self.app.api.move_to
+        self.fault("move_to", lambda real, *a: (sent.append(time.monotonic()), real_move(*a)))
+        came = []
+
+        def late(real):
+            time.sleep(2)
+            came.append(time.monotonic())
+            return real()
+        self.fault("positions", late)
+        self.wait(1.3)
+        self.assertEqual(self.step("Z", 0.01)[0], 200)                       # late, but made
+        self.assertGreater(sent[0], came[0])
+
+        def hangs(real):
+            time.sleep(5)
+            raise ps.StageError("no reply")
+        self.doCleanups()
+        self.until(lambda: self.app._shown("Z") == 1.01, 5)
+        self.fault("move_to", lambda real, *a: sent.append(a))
+        self.fault("positions", hangs)
+        self.wait(1.3)
+        n = len(sent)
+        code, answer = self.step("Z", 0.01)                                  # never sent: nothing can be under way
+        self.assertEqual((code, len(sent)), (503, n))
+        self.assertIn("dropped", answer["error"])
+        self.doCleanups()
+        self.until(lambda: time.monotonic() - self.app._read_done < 0.5 and self.app._shown("Z") == 1.01, 10)
+        self.assertEqual(self.status()["z_run"], before["z_run"])
+
     def test_axis_left_out(self):
         def left_out(real):
             return {ax: st for ax, st in real().items() if ax != "z"}
