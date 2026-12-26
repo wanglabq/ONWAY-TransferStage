@@ -103,6 +103,51 @@ class Window(unittest.TestCase):
         return self.web("command/axis/rel", {"axis": axis, "delta": delta, **more})
 
 
+class AutoZeroStrip(Window):
+    """Orange while it runs, green when it has finished, red if it was stopped."""
+
+    def strip(self):
+        self.app._show_zero()
+        return self.app.zero_strip.cget("text"), str(self.app.zero_strip.cget("bg"))
+
+    def test_strip(self):
+        app, panel = self.app, ps.T["panel"]
+        self.until(lambda: "needed: the position of X and Y" in self.strip()[0])
+        self.assertEqual(self.strip()[1], panel)
+
+        app.auto_zero()                                        # stopped half way
+        self.until(lambda: app._zero_step != "starting")
+        text, colour = self.strip()
+        self.assertIn("IS RUNNING", text)
+        self.assertIn("X ", text)
+        self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.ui.BUSY_BG, "Zeroing..."))
+        app.stop_all()
+        self.until(lambda: not app._auto_zeroing.is_set())
+        text, colour = self.strip()
+        self.assertIn("NOT FINISHED", text)
+        self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.T["accent2"], "Auto Zero"))
+
+        app.auto_zero()                                        # to the end
+        seen = set()
+        self.until(lambda: seen.add(self.strip()[0].split("   ")[1][0]) or not app._auto_zeroing.is_set())
+        self.assertLessEqual({"X", "Y"}, seen)
+        self.until(lambda: all(app._xy_known.values()))
+        text, colour = self.strip()
+        self.assertIn("FINISHED at", text)
+        self.assertIn("X and Y", text)
+        self.assertEqual(colour, ps.T["accent3"])
+
+        app._xy_position_lost("Y")                             # green must not outlive the zero
+        self.assertEqual(self.strip(), ("Auto Zero needed: the position of Y is not confirmed", panel))
+
+    def test_unexpected_error_is_not_running_for_ever(self):
+        app = self.app
+        with mock.patch.object(app, "_auto_zero_axis", side_effect=OSError("disk")), mock.patch.object(threading, "excepthook"):
+            app.auto_zero()
+            self.until(lambda: not app._auto_zeroing.is_set())
+        self.assertIn("NOT FINISHED", self.strip()[0])
+
+
 class RemoteSteps(Window):
     def test_remote_steps(self):
         # Before Auto Zero there are no limits: nothing may move, even with Remote on.

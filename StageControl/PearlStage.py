@@ -411,6 +411,8 @@ class PearlStageGUI(tk.Tk):
         }
         self._range_dirty = False
         self._auto_zeroing = threading.Event()
+        self._zero = {"state": ""}               # Auto Zero for the strip: "", "running", "done" or "stopped". Replaced whole, never changed
+        self._zero_step = ""                     # what it does right now
         self._contact = False                  # positions are being read
         self.EXTENT = (-DEFAULT_PLOT_RANGE_MM, DEFAULT_PLOT_RANGE_MM) * 2
         self._status_msg = ""
@@ -592,12 +594,15 @@ class PearlStageGUI(tk.Tk):
             steps = {"speed": "setting speed", "origin": "returning to origin",
                      "minus end": "measuring the - end (first run only)", "plus end": "moving to the + end",
                      "center": "moving to the middle", "zero": "setting 0"}
-            self._set_status(f"Auto zero: {axis} {steps.get(msg['step'], msg['step'])}...")
+            self._zero_step = f"{axis} {steps.get(msg['step'], msg['step'])}"
+            self._set_status(f"Auto zero: {self._zero_step}...")
 
     # ---- X/Y position across restarts ----
     def _xy_position_lost(self, ax):
         self._xy_known[ax] = False
         self._xy_lost.add(ax)
+        if self._zero["state"] == "done":        # "finished" must not stand there for a zero that is gone
+            self._zero = {"state": ""}
         self._forget_xy(ax)
         self._set_status(f"{', '.join(sorted(self._xy_lost))}: last recorded position, not confirmed. "
                          "No travel limits: watch the stage. Run Auto Zero when it is clear.")
@@ -865,12 +870,15 @@ class PearlStageGUI(tk.Tk):
         main.pack(fill="both", expand=True, padx=4, pady=4)
         for col in (0, 1):
             main.grid_columnconfigure(col, weight=1, uniform="cards")
-        main.grid_rowconfigure(3, weight=1)
+        main.grid_rowconfigure(4, weight=1)
         self._build_global(ui.card(main, row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4)))
-        self._build_xy(ui.card(main, row=1, column=0, rowspan=2, sticky="nsew", padx=(0, 2), pady=(0, 4)))
-        self._build_z(ui.card(main, row=1, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
-        self._build_r(ui.card(main, row=2, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
-        self._build_logger(ui.card(main, row=3, column=0, columnspan=2, sticky="nsew"))
+        # Always there, so that no button moves when Auto Zero starts or ends.
+        self.zero_strip = ui.label(ui.card(main, row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4)), "", "label", True)
+        self.zero_strip.pack(fill="x", ipady=3)
+        self._build_xy(ui.card(main, row=2, column=0, rowspan=2, sticky="nsew", padx=(0, 2), pady=(0, 4)))
+        self._build_z(ui.card(main, row=2, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
+        self._build_r(ui.card(main, row=3, column=1, sticky="nsew", padx=(2, 0), pady=(0, 4)))
+        self._build_logger(ui.card(main, row=4, column=0, columnspan=2, sticky="nsew"))
 
         tk.Frame(self, bg=T["border"], height=1).pack(fill="x")
         bar = ui.frame(self)
@@ -913,7 +921,8 @@ class PearlStageGUI(tk.Tk):
         row.pack(fill="x", padx=8, pady=6)
         ui.label(row, "Global", "title", True).pack(side="left", padx=(0, 6))
         ui.button(row, "?", lambda: ui.popup(self, "Transfer Pearl Stage Control", (
-            "Auto Zero: drives X and Y to both ends of their travel and sets 0 in the middle. Clear the stage first.\n\n"
+            "Auto Zero: drives X and Y to both ends of their travel and sets 0 in the middle. Clear the stage first. "
+            "The strip below is orange while it runs, green when it has finished, and red if it was stopped.\n\n"
             "mm / \u00b5m: unit of the X and Y positions and steps.\n\n"
             "Hold to jog: on = holding an arrow, +, \u2212, Up or Down keeps moving until release; "
             "off = every press is one step.\n\n"
@@ -1133,7 +1142,7 @@ class PearlStageGUI(tk.Tk):
         e.bind("<Return>", lambda _e: self.focus_set())
         e.bind("<FocusOut>", lambda _e: self._set_log_root(self.log_path_var.get()))
         ui.button(top, "Browse", self._browse_log_root, 7).grid(row=0, column=2)
-        self.log_box = tk.Text(card, height=6, wrap="word", bg=ui.UI_BG, fg=ui.UI_FG, font=ui.font("small"), state="disabled")
+        self.log_box = tk.Text(card, height=3, wrap="word", bg=ui.UI_BG, fg=ui.UI_FG, font=ui.font("small"), state="disabled")
         self.log_box.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
     def _browse_log_root(self):
@@ -1624,6 +1633,8 @@ class PearlStageGUI(tk.Tk):
         self.log("[AUTO ZERO] start " + "/".join(axes))
         self._goto_stop.set()
         self._goto_stop = threading.Event()
+        self._zero_step = "starting"
+        self._zero = {"state": "running", "since": time.monotonic()}
         self._auto_zeroing.set()
         self._goto_thread = threading.Thread(target=self._auto_zero_worker, args=(axes, self._goto_stop), daemon=True)
         self._goto_thread.start()
@@ -1652,7 +1663,7 @@ class PearlStageGUI(tk.Tk):
         return f"{ax} span {result['span']:,d}"
 
     def _auto_zero_worker(self, axes, stop_event):
-        done = []
+        done, end = [], "stopped"
         try:
             for ax in axes:
                 if stop_event.is_set():
@@ -1660,6 +1671,7 @@ class PearlStageGUI(tk.Tk):
                 done.append(self._auto_zero_axis(ax))
             self._set_status(f"Auto zero done: 0 is the middle ({'; '.join(done)} pulses).")
             self.log(f"[AUTO ZERO] done ({'; '.join(done)})")
+            end = "done"
         except StageError as e:
             if len(done) < len(axes):
                 ax = axes[len(done)]
@@ -1670,9 +1682,33 @@ class PearlStageGUI(tk.Tk):
             self._set_status(f"Auto zero stopped: {e}. Position not confirmed{ok}; run Auto Zero again.")
             self.log(f"[AUTO ZERO] stopped: {e}")
         finally:
-            for ax in axes:
-                self._apply_speed(ax)
-            self._auto_zeroing.clear()
+            try:
+                for ax in axes:
+                    self._apply_speed(ax)
+            finally:
+                self._zero = {"state": end, "text": " and ".join(axes), "at": time.strftime("%H:%M"), "since": time.monotonic()}
+                self._auto_zeroing.clear()
+
+    def _show_zero(self):
+        """The strip under Global, and the button: is Auto Zero running, finished, stopped, or needed?"""
+        zero, panel = self._zero, T["panel"]
+        unknown = [ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]]
+        if zero["state"] == "running":
+            m, s = divmod(int(time.monotonic() - zero["since"]), 60)
+            look = f"AUTO ZERO IS RUNNING  ({m}:{s:02d})   {self._zero_step}   Keep the stage clear", ui.BUSY_BG, ui.UI_FG
+        elif zero["state"] == "done" and (not unknown or time.monotonic() - zero["since"] < 2):   # the next read confirms it
+            look = f"AUTO ZERO FINISHED at {zero['at']}   0 is in the middle of {zero['text']}", T["accent3"], "white"
+        elif zero["state"] == "stopped":
+            look = f"AUTO ZERO STOPPED at {zero['at']}, NOT FINISHED   Run it again when the stage is clear", T["accent2"], "white"
+        elif unknown:
+            look = f"Auto Zero needed: the position of {' and '.join(unknown)} is not confirmed", panel, T["accent2"]
+        elif self.conn["X"] or self.conn["Y"]:
+            look = "Auto Zero not needed: the X/Y position is confirmed", panel, T["text_dim"]
+        else:
+            look = "X/Y not connected", panel, T["text_dim"]
+        ui.show(self.zero_strip, text=look[0], bg=look[1], fg=look[2])
+        busy = zero["state"] == "running"
+        ui.show(self.autozero_btn, text="Zeroing..." if busy else "Auto Zero", bg=ui.BUSY_BG if busy else ui.UI_BG)
 
     def _stop_all_button(self):
         self._remote_off()
@@ -2124,6 +2160,7 @@ class PearlStageGUI(tk.Tk):
                 self._draw_height(z)
             if self.status_var.get() != self._status_msg:
                 self.status_var.set(self._status_msg)
+            self._show_zero()
             unknown = any(self.conn[ax] and not self._xy_known[ax] for ax in ("X", "Y"))
             attention = not self._contact or unknown and not self._auto_zeroing.is_set()
             ui.show(self.status_label, fg=T["accent2"] if attention else T["text_dim"])

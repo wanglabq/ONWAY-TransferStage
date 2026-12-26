@@ -21,6 +21,7 @@ T = dict(
 )
 UI_BG, UI_FG, UI_BORDER = "white", "black", "black"
 ACTIVE_BG, ACTIVE_FG = "#331ef0", "#f5dbab"
+BUSY_BG = "#FFB300"      # something runs by itself
 
 SIZES = dict(title=13, label=11, button=10, stop=13, table=13, focus=12, coord=10, small=9)
 
