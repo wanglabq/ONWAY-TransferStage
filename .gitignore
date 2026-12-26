@@ -4,7 +4,6 @@ StageControl/xy_position.json*
 StageControl/logs/
 Recorder/recorder.ini
 Recorder/rclone.exe
-Recorder/box_done.txt
 .venv/
 __pycache__/
 *.pyc

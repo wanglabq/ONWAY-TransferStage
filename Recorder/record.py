@@ -17,6 +17,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -60,6 +62,18 @@ def read_ini(path):
     except (OSError, configparser.Error, UnicodeError):
         pass
     return cfg
+
+
+def upload(folder):
+    """Starts the upload to Box (box.py) as a program of its own, which goes on when this one is closed.
+    It does nothing if nobody has signed in. Only for the folder of the recorder's settings, never for another one."""
+    ours = read_ini(os.path.join(HERE, "recorder.ini")).get("Recorder", "folder", fallback="")
+    if ours and os.path.normcase(os.path.normpath(ours)) == os.path.normcase(os.path.normpath(folder)):
+        try:
+            subprocess.Popen([sys.executable, os.path.join(HERE, "box.py")], cwd=HERE, close_fds=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x00004000)
+        except OSError:
+            pass                                 # the recording is saved; the next one uploads this one too
 
 
 class Table:
@@ -403,6 +417,7 @@ class Recorder:
             except OSError as e:
                 problem = f"Some data could not be saved: {e.strerror or e}"
         rec.problem = problem
+        upload(os.path.dirname(rec.folder))
         return rec
 
     def _write(self):

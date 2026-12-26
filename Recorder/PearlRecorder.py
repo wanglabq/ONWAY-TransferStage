@@ -27,13 +27,12 @@ from ui_theme import T  # noqa: E402
 SETTINGS = os.path.join(record.HERE, "recorder.ini")
 TEMP_CONFIGS = (r"C:\GitHub\ONWAY-TransferStage\TempControl\TempConfig.ini",   # the copy in use on Pearl's PC
                 os.path.join(record.REPO, "TempControl", "TempConfig.ini"))
-RCLONE = os.path.join(record.HERE, "rclone.exe")
 RATES = ("1", "2", "5", "10", "60")
 MIN_EVERY, MAX_EVERY = 0.5, 3600
 SIZES = (("Full", record.FULL_SIZE), ("1600 px", 1600))
 START_FREE = 2e9
 HELP = (
-    "Start makes a new folder in Save in and records until Stop. Changing a setting never changes a recording "
+    "Start makes a new folder and records until Stop. Changing a setting never changes a recording "
     "that is already running.\n\n"
     "Keep these open: the Pearl Camera window (pictures), the stage window and the temperature window (inputs). "
     "Each has a line under Programs. If one is closed, the rest is still recorded, and it is picked up again when it opens.\n\n"
@@ -42,10 +41,10 @@ HELP = (
     "device's folder on the drive. All of it can be typed too, and all of it is optional. On stamp: the flakes that hang there "
     "already. Folder shows the name of the folder that Start makes. Project and device are kept for the next recording, the "
     "flakes are not.\n\n"
-    "Box: Sign in opens Box's own page in a private browser window. Sign in there, press Grant access, and close that window. "
-    "From then on every recording in Save in goes to Box by itself: pictures while you record, the rest after Stop. "
-    "Recordings of the pickup program go there once they are finished. The sign-in is not kept: it ends with Sign out or "
-    "when this window closes. Leave the window open until it says that all recordings are on Box.\n\n"
+    "Box: press Sign in once. Box's own page opens in a private browser window: sign in there, press Grant access, close it. "
+    "From then on every recording goes to Box by itself after Stop, also the recordings of the pickup program, and also when "
+    "this window is closed. The sign-in is kept, encrypted, for this Windows account on this PC until Sign out. The folder "
+    "above Box keeps a copy.\n\n"
     "In the folder:\n"
     "names.json - flake, project, device, the flake's photo and the device's folder\n"
     "inputs.csv - every step, hold, typed position, speed, Stop, setpoint and setting, with its time\n"
@@ -88,8 +87,8 @@ class RecorderWindow(tk.Tk):
         self.recorder = record.Recorder(stage, temp)
         self.rec, self.busy, self._drawn, self._results = None, "", 0, queue.Queue()
         self.closed = False
-        self.box_link = box.Uploader(cfg.get("Box", "rclone", fallback=RCLONE), os.path.join(os.path.dirname(settings), "box_done.txt"),
-                                     cfg.get("Box", "folder", fallback=box.FOLDER))
+        self.kept, self._asking, self._box_said = box.Kept(), None, ""
+        self._signing = threading.Thread()
 
         self.title("TRANSFER PEARL RECORDER")
         self.geometry("760x790")
@@ -101,8 +100,8 @@ class RecorderWindow(tk.Tk):
                 self.iconbitmap(icon)
             except tk.TclError:
                 pass
-        self.folder = tk.StringVar(self, cfg.get("Recorder", "folder", fallback=os.path.join(
-            os.path.expanduser("~"), "Desktop", "transfer_pearl", "recordings")))
+        self.folder = cfg.get("Recorder", "folder", fallback="").strip() or os.path.join(       # only recorder.ini changes it
+            os.path.expanduser("~"), "Desktop", "transfer_pearl", "recordings")
         self.name = tk.StringVar(self, nm.WHAT)
         kept = {k: cfg.get("Names", k, fallback="") for k in ("project", "device", "device_folder", "device_step")}
         self.flake, self.on_stamp = tk.StringVar(self), tk.StringVar(self)
@@ -116,6 +115,7 @@ class RecorderWindow(tk.Tk):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._refresh)
+        record.upload(self.folder)       # what was left the last time
 
     # ---- layout ----
     def _build(self):
@@ -138,12 +138,9 @@ class RecorderWindow(tk.Tk):
         grid = ui.frame(card)
         grid.pack(fill="x", padx=8, pady=(0, 8))
         grid.grid_columnconfigure(1, weight=1)
-        ui.label(grid, "Save in", anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        self.folder_entry = ui.entry(grid, self.folder, 50, "label")
-        self.folder_entry.grid(row=0, column=1, sticky="ew", pady=3)
-        self.browse_btn = ui.button(grid, "Browse", self._browse, 8)
-        self.browse_btn.grid(row=0, column=2, padx=(6, 0))
-        ui.button(grid, "Open", self._open_folder, 6).grid(row=0, column=3, padx=(4, 0))
+        ui.label(grid, "Saved in", anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        ui.label(grid, self.folder, "small", anchor="w").grid(row=0, column=1, sticky="ew", pady=3)
+        ui.button(grid, "Open", self._open_folder, 8).grid(row=0, column=2, padx=(6, 0))
         self.name_entries = self._names(grid)
         ui.label(grid, "Pictures", anchor="w").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=3)
         line = ui.frame(grid)
@@ -152,11 +149,11 @@ class RecorderWindow(tk.Tk):
         self.every_entry = ui.entry(line, self.every, 5, "label", "center")
         self.every_entry.pack(side="left")
         ui.label(line, "s").pack(side="left", padx=(4, 8))
-        self.locked = [self.folder_entry, self.browse_btn, self.photo_btn, self.device_btn, *self.name_entries, self.every_entry]
+        self.locked = [self.photo_btn, self.device_btn, *self.name_entries, self.every_entry]
         self._choices(line, self.every, RATES, 3)
         ui.label(line, "Size").pack(side="left", padx=(14, 6))
         self._choices(line, self.size, [name for name, _ in SIZES], 7)
-        for e in (self.folder_entry, *self.name_entries, self.every_entry):
+        for e in (*self.name_entries, self.every_entry):
             e.bind("<Return>", lambda _e: self.focus_set())
 
         card = ui.card(main, row=1, column=0, sticky="ew", pady=(0, 4))
@@ -248,11 +245,6 @@ class RecorderWindow(tk.Tk):
         paint()
 
     # ---- actions ----
-    def _browse(self):
-        path = filedialog.askdirectory(initialdir=self.folder.get(), title="Folder for the recordings")
-        if path:
-            self.folder.set(os.path.normpath(path))
-
     def _choose_photo(self):
         path = filedialog.askopenfilename(title="Owl photo of the flake", filetypes=(
             ("Photos", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"), ("All files", "*.*")))
@@ -286,22 +278,44 @@ class RecorderWindow(tk.Tk):
                 "device_folder": place.get("device_folder", ""), "device_step": place.get("device_step", "")}
 
     def _open_folder(self):
-        path = self.rec.folder if self.rec else self.folder.get().strip()
+        path = self.rec.folder if self.rec else self.folder
         if os.path.isdir(path):
             os.startfile(path)
         else:
             self.message = "That folder does not exist yet. Start makes it."
 
     def _box_sign(self):
-        if self.box_link.state == "off":
-            self.box_link.sign_in()
-        elif self._may_leave_box("Sign out"):
-            self.box_link.sign_out()
+        if self._asking:                     # Cancel
+            self._asking.close()
+        elif self.box_btn.cget("text") == "Sign out":
+            if messagebox.askyesno("Box", "Sign out of Box? Recordings are not uploaded any more until someone signs in.", parent=self):
+                self.kept.forget()
+        else:
+            exe, target, _ = box.settings(self.settings)
+            self._box_said = ""
+            if not self._signing.is_alive():
+                self._signing = threading.Thread(target=self._sign_in, args=(exe, target), daemon=True)
+                self._signing.start()
 
-    def _may_leave_box(self, what):
-        return self.box_link.state != "on" or not self.box_link.left or messagebox.askyesno(
-            "Box", f"{self.box_link.left} recording(s) are not completely on Box yet. They stay in Save in and are uploaded "
-            f"after the next sign-in.\n\n{what} now?", parent=self)
+    def _sign_in(self, exe, target):
+        def make(*args):
+            self._asking = box.Rclone(*args)
+            return self._asking
+        try:
+            box.sign_in(exe, target, self.kept, make)
+            record.upload(self.folder)
+        except Exception as e:               # whatever is wrong: say it, never take the recording down
+            self._box_said = f"Not signed in to Box: {e}"
+        self._asking = None
+
+    def _show_box(self):
+        text, problem, ended = self.kept.said()
+        if self._asking:
+            text, problem = "Sign in on the Box page in the browser, press Grant access, then close that window", False
+        elif self._box_said:
+            text, problem = self._box_said, True
+        ui.show(self.box_text, text=text, fg=T["accent2"] if problem else T["text_dim"])
+        ui.show(self.box_btn, text="Cancel" if self._asking else "Sign out" if self.kept.signed_in() and not ended else "Sign in")
 
     def _start_stop(self):
         if self.busy:
@@ -312,7 +326,7 @@ class RecorderWindow(tk.Tk):
             self._start()
 
     def _start(self):
-        folder = self.folder.get().strip()
+        folder = self.folder
         try:
             every = float(self.every.get().replace(",", "."))
         except ValueError:
@@ -321,11 +335,11 @@ class RecorderWindow(tk.Tk):
             self.message = f"Pictures: type {MIN_EVERY:g} to {MAX_EVERY} seconds."
             return
         if not os.path.isabs(folder):
-            self.message = "Choose a folder with Browse."
+            self.message = "The folder in recorder.ini is not a full path."
             return
         free = free_space(folder)
         if free is not None and free < START_FREE:
-            self.message = f"Only {size_text(free)} free there. Choose another folder."
+            self.message = f"Only {size_text(free)} free there. Make room there first."
             return
         missing = [f"{s.name}: {s.text}" for s in self.recorder.sources if not s.ok]
         if missing and not messagebox.askyesno(
@@ -357,9 +371,6 @@ class RecorderWindow(tk.Tk):
             self.message = rec.problem or f"Saved in {rec.folder}"
             self.flake.set("")               # an old flake must not get into the next recording
             self.on_stamp.set("")
-            self.box_link.left += 1          # until it has looked itself
-            self.box_link.recording = None   # before it is woken, or it would wait for the next round
-            self.box_link.now()
             if then:
                 then()
         self._work("Saving...", self.recorder.stop, done)
@@ -395,14 +406,14 @@ class RecorderWindow(tk.Tk):
             return
         if self.recorder.active:
             if messagebox.askyesno("Recording", "Stop the recording and close?", parent=self):
-                self._stop(then=self._on_close)
+                self._stop(then=self._close)
             return
-        if self._may_leave_box("Close"):
-            self._close()
+        self._close()
 
     def _close(self):
         self.closed = True
-        self.box_link.sign_out()
+        if self._asking:
+            self._asking.close()
         self.recorder.close()
         self.destroy()
 
@@ -425,11 +436,7 @@ class RecorderWindow(tk.Tk):
             ui.show(w, state="disabled" if active or self.busy else "normal")
         ui.show(self.called, text=os.path.basename(active.folder) if active else
                 "<date>_<time> " + nm.title(self.name.get().strip(), self.names_now()))
-        link = self.box_link
-        link.folder = self.folder.get().strip()
-        link.recording = active.folder if active else None
-        ui.show(self.box_text, text=link.text, fg=T["accent2"] if link.problem else T["text_dim"])
-        ui.show(self.box_btn, text={"off": "Sign in", "on": "Sign out"}.get(link.state, "Cancel"))
+        self._show_box()
         if self.busy:
             ui.show(self.clock, text=self.busy, fg=T["text_dim"])
         elif active:
@@ -462,7 +469,7 @@ class RecorderWindow(tk.Tk):
                 ui.add_lines(self.box, "\n".join(list(rec.lines)[-(count - self._drawn):]))
                 self._drawn = count
         else:
-            ui.show(self.totals, text="Choose where to save, then press Start.")
+            ui.show(self.totals, text="Fill in what is known, then press Start.")
         problem = active.problem if active else ""
         ui.show(self.status, text=problem or self.message or (f"Saving to {active.folder}" if active else ""),
                   fg=T["accent2"] if problem else T["text_dim"])

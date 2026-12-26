@@ -255,6 +255,9 @@ class WindowTest(Programs):
 
     def setUp(self):
         super().setUp()
+        home = mock.patch.object(PearlRecorder.box, "HOME", self.path("home"))       # never the real sign-in
+        home.start()
+        self.addCleanup(home.stop)
         self.recorder.close()
         with open(self.path("recorder"), "w", encoding="utf-8") as f:
             f.write(f"[Recorder]\nfolder = {os.path.join(self.dir.name, 'out')}\npicture_every_s = 0.5\n"
