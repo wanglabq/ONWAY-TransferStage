@@ -7,7 +7,7 @@
 | X, Y | Two SIGMA-KOKI SRC-101A controllers, SGDC10-13 actuators | One USB cable each (FTDI), e.g. COM10 and COM11 |
 | Z (stamp height), R (rotation) | Onway GSJ400 / MCC-4 controller | USB-RS232 cable, e.g. COM5 |
 
-All motion goes through the Wang Lab Universal Control API (`wanglabq/onway-3-axis-long-range`, branch `feature/transfer-pearl`). The GUI starts the API's bridge, a Node.js process. The bridge drives X/Y over serial and Z/R through the vendor's `MCC4DLL.dll`, which runs in 32-bit Python.
+All motion goes through the Wang Lab Universal Control API (`wanglabq/onway-3-axis-long-range`, branch `fix/mcc4-hang`). The GUI starts the API's bridge, a Node.js process. The bridge drives X/Y over serial and Z/R through the vendor's `MCC4DLL.dll`, which runs in 32-bit Python.
 
 ```
 PearlStage.py (64-bit Python) ──JSON lines──> node bin/stage-bridge.js ──serial──> SRC-101A X, Y
@@ -36,13 +36,15 @@ Clone both repositories **into the same folder** (the GUI looks for the API next
 ```powershell
 cd $HOME\Documents\GitHub
 git clone -b Transfer_Pearl_20261221 https://github.com/wanglabq/ONWAY-TransferStage.git
-git clone -b feature/transfer-pearl https://github.com/wanglabq/onway-3-axis-long-range.git
+git clone -b fix/mcc4-hang https://github.com/wanglabq/onway-3-axis-long-range.git
 cd onway-3-axis-long-range
 npm install --no-save serialport@13
 cd ..\ONWAY-TransferStage\StageControl
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
+
+**Pearl needs the branch `fix/mcc4-hang`.** On `feature/transfer-pearl`, one call of the vendor's DLL that never returns blocks Z and R, Stop included, until the program is restarted; X and Y cannot be moved after their position was lost; and Auto Zero fails if half the stroke is more than 1,000,000 counts. The log says so when the older one is in use. On a PC that has it already, with the stage program closed: `git fetch`, then `git switch fix/mcc4-hang`.
 
 `onway-3-axis-long-range` is private: sign in to GitHub with an account in the wanglabq organization when git asks.
 
@@ -98,7 +100,7 @@ cd $HOME\Documents\GitHub\onway-3-axis-long-range
 $env:PYTHON = "py"; npm test
 ```
 
-All tests should pass. They use simulated controllers and a stand-in for MCC4DLL.
+All tests should pass. They use simulated controllers and a stand-in for MCC4DLL. `python StageControl\test_remote.py` in this repository does the same for the window (a few minutes; it opens windows, nothing real moves).
 
 ## Troubleshooting
 

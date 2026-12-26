@@ -1,6 +1,7 @@
 """The remote steps of PearlStage, on the API's simulated controllers. No hardware.
 
   python StageControl/test_remote.py      needs Node.js and onway-3-axis-long-range next to this repository
+                                          (or in the folder PEARL_API_DIR), branch fix/mcc4-hang
 """
 import json
 import os
@@ -24,7 +25,9 @@ port_y = SIM
 limits_x =
 limits_y =
 [ZR]
-port = SIM
+{zr}
+[Api]
+api_dir = {api_dir}
 [Keyboard]
 enabled = false
 [MQTT]
@@ -38,6 +41,8 @@ mirror_y = true
 
 
 class Window(unittest.TestCase):
+    zr = "port = SIM"
+
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory()
@@ -47,7 +52,7 @@ class Window(unittest.TestCase):
         ps.CONFIG_PATH = os.path.join(cls.dir.name, "config.ini")
         ps.XY_POSITION_PATH = os.path.join(cls.dir.name, "xy_position.json")
         with open(ps.CONFIG_PATH, "w", encoding="utf-8") as f:
-            f.write(CONFIG.format(port=cls.port))
+            f.write(CONFIG.format(port=cls.port, zr=cls.zr, api_dir=os.environ.get("PEARL_API_DIR", "")))
         ps.messagebox.askyesno = lambda *a, **k: True          # Auto Zero asks first
         cls.app = ps.PearlStageGUI()
         cls.app.update()
@@ -90,6 +95,20 @@ class Window(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "timed out")
             self.app.update()
             time.sleep(0.01)
+
+    def status(self):
+        return self.web("status")[1]
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        self.until(lambda: time.monotonic() > end)
+
+    def fault(self, name, new):
+        """The bridge call `name` replaced by new(the real one, *args), until the end of the test."""
+        real = getattr(self.app.api, name)
+        patch = mock.patch.object(self.app.api, name, lambda *a: new(real, *a))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def remote(self, on, pair="X/Y"):
         if bool(self.app.remote[pair].get()) != on:
@@ -253,20 +272,6 @@ class StopsAndFaults(Window):
         self.remote(True, "Z/R")
         self.app._remote_zr_t = 0.0
 
-    def status(self):
-        return self.web("status")[1]
-
-    def wait(self, seconds):
-        end = time.monotonic() + seconds
-        self.until(lambda: time.monotonic() > end)
-
-    def fault(self, name, new):
-        """The bridge call `name` replaced by new(the real one, *args), until the end of the test."""
-        real = getattr(self.app.api, name)
-        patch = mock.patch.object(self.app.api, name, lambda *a: new(real, *a))
-        patch.start()
-        self.addCleanup(patch.stop)
-
     def test_stop_drops_a_step_that_waits(self):
         before = self.status()
         step, answer = self.ask("command/axis/rel", {"axis": "Z", "delta": 0.05})
@@ -334,6 +339,17 @@ class StopsAndFaults(Window):
             self.assertIn("stopped", answer[0][1]["error"])
             after = self.status()
             self.assertEqual((after["stops"], after["remote_axes"]), (before["stops"], before["remote_axes"]))
+
+    def test_an_api_that_is_too_old_is_named(self):
+        def old(real):
+            return {ax: {**st, "speed": 0} if ax in "zr" else st for ax, st in real().items()}
+
+        def told():
+            return [e for e in self.app._inputs if "fix/mcc4-hang" in e["text"]]
+        self.assertFalse(told())
+        self.fault("positions", old)
+        self.wait(0.5)
+        self.assertEqual(len(told()), 1)
 
     def test_step_right_after_a_manual_move(self):
         self.app._zr_move_to("Z", 1.1, "ABS")          # not seen by a read yet
@@ -637,6 +653,57 @@ class StopsAndFaults(Window):
         self.assertEqual(self.app._shown("Z"), 1.01)   # it did move
         self.assertEqual((code, answer["ok"]), (503, False))
         self.assertIn("may still move", answer["error"])
+
+
+class LostLink(Window):
+    """The bridge's real way to the Z/R controller, up to the vendor's DLL, which fake_mcc4.py replaces."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.faults = tempfile.TemporaryDirectory()
+        cls.zr = f"port = COM5\npython = {sys.executable}\npython_args = -B {os.path.join(ps.BASE_DIR, 'fake_mcc4.py')}"
+        with mock.patch.dict(os.environ, MCC4_FAKE="1", FAKE_MCC4=cls.faults.name):
+            super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        cls.faults.cleanup()
+
+    def setUp(self):
+        self.app.api.move_to("z", 12.0)
+        self.app.api.move_to("r", -29.9)
+        self.until(lambda: (self.app._shown("Z"), self.app._shown("R")) == (12.0, -29.9))
+        self.until(lambda: time.time() - float(self.app._z_run) > 1)
+        self.remote(True, "Z/R")
+        self.still()
+
+    def cause(self, fault):
+        """Ask the fake DLL for a fault, and wait until it has happened."""
+        path = os.path.join(self.faults.name, fault)
+        open(path, "w").close()
+        self.until(lambda: not os.path.exists(path))
+
+    def test_a_dll_that_hangs_comes_back_by_itself(self):
+        self.cause("hang")
+        start, refused = time.monotonic(), []
+
+        def move():
+            try:
+                self.app.api.move_to("z", 5.0)
+            except ps.StageError as e:
+                refused.append(e)
+        late = threading.Thread(target=move)
+        late.start()
+        self.until(lambda: self.app._shown("Z") is None)
+        self.assertIn("cannot be read", self.step("Z", 0.01)[1]["error"])
+        self.until(lambda: self.app._shown("Z") is not None, 20)
+        self.assertLess(time.monotonic() - start, 15)
+        late.join()
+        self.assertTrue(refused)
+        self.wait(0.5)
+        self.assertEqual((self.app._shown("Z"), self.app._shown("R")), (12.0, -29.9))      # that move is not made late
+        self.assertEqual(self.web("command/stop_all", {})[0], 200)                          # Stop reaches it again
 
 
 if __name__ == "__main__":

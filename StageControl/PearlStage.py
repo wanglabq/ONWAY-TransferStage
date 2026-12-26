@@ -2064,6 +2064,7 @@ class PearlStageGUI(tk.Tk):
 
     def _poll_positions(self):
         failures, lost_t = 0, None                     # lost_t: since when Z or R cannot be read
+        old_api = False
         while not self._closing.is_set():
             while self._resend_speed:
                 self._apply_speed(self._resend_speed.pop())
@@ -2071,6 +2072,10 @@ class PearlStageGUI(tk.Tk):
                 t, good = time.monotonic(), {}
                 try:
                     good = {name.upper(): st for name, st in self.api.positions().items() if "position" in st}
+                    if not old_api and any("speed" in good.get(ax, {}) for ax in ZR_AXES):   # gone since fix/mcc4-hang
+                        old_api = True
+                        self.log("[API] onway-3-axis-long-range is too old: a Z/R controller that hangs will not come "
+                                 "back, and Stop will not reach it. Use its branch fix/mcc4-hang (INSTALL.md).")
                     for ax in ZR_AXES:
                         if ax in good:
                             self._check_jump(ax, good[ax]["position"] / ZR_PULSES_PER_UNIT)
