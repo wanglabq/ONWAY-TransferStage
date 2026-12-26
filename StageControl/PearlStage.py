@@ -94,6 +94,7 @@ REMOTE_MAX_STEP = {"X": 3.0, "Y": 3.0, "Z": 0.05, "R": 2.0}
 REMOTE_MAX_DOWN_MM = 0.01
 REMOTE_ZR_GAP_S = 0.4         # the MCC-4 stopped answering after many moves in a short time
 REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
+JUMP_READS = 3                # Z or R somewhere else all at once: only this many reads in a row make it true
 MQTT_GAP_S, MQTT_REPEAT_S = 0.2, 5.0   # at most this often while something changes; again this often when nothing does
 ZR_LOST_S = 2.0               # Z/R not readable for longer: its controller may have restarted
 
@@ -430,6 +431,7 @@ class PearlStageGUI(tk.Tk):
         self._read_ok = {"X": False, "Y": False, "Z": False, "R": False}   # the last read of the axis worked
         self._read_t = {"X": 0.0, "Y": 0.0, "Z": 0.0, "R": 0.0}   # when the last good read was asked for
         self._read_lock = threading.Lock()     # these four change together
+        self._doubt = {}                       # Z or R -> (reading that is not believed yet, reads in a row, since)
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
         self._zr_steps, self._zr_wait = {}, set()   # steps not sent yet; axes that sent one just now
@@ -1781,7 +1783,9 @@ class PearlStageGUI(tk.Tk):
     def _zr_send_steps(self, ax, tag):
         self._zr_wait.discard(ax)
         step = self._zr_steps.pop(ax, 0.0)
-        if step and self._zr_ok(ax):
+        if step and self._zr_ok(ax) and any(self.conn[a] and not self._read_ok[a] for a in ZR_AXES):   # one controller, one doubt
+            self._set_status(f"{ax}: no step, it would start from the last reading. Wait until the ? is gone.")
+        elif step and self._zr_ok(ax):
             self._zr_wait.add(ax)
             self._zr_move_to(ax, self._zr_pos(ax) + step, tag)
             self.after(STEP_GAP_MS, self._zr_send_steps, ax, tag)
@@ -2040,12 +2044,33 @@ class PearlStageGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Polling and display
     # ------------------------------------------------------------------
-    def _check_jump(self, ax, new: float):
-        """Z or R further off than it can go in that time, plus one remote step: its counter was reset."""
-        old, seconds = self._zr_pos(ax), time.monotonic() - self._read_t[ax] if self._moving(ax) else 0
+    def _believe(self, ax, new: float, other) -> bool:
+        """Is this reading of Z or R the position? Not if it is further off than the axis can go in that time, plus one
+        remote step: a wrong answer, or its counter was reset, which JUMP_READS equal readings tell apart.
+        other: what the other of the two reads now, or None. The controller has answered for R with the place of Z
+        (25 Dec 2026), so that has to last ZR_LOST_S before it counts, and is noticed also when the two are close."""
+        old, moving, pulse = self._zr_pos(ax), self._moving(ax), 1.01 / ZR_PULSES_PER_UNIT
         speed = max((self._motion.get(ax) or {}).get("speed") or self.cfg["zr"][ax]["speed"], self._jog_speed if ax == "Z" else 0)
-        if not self._read_t[ax] or abs(new - old) <= REMOTE_MAX_STEP[ax] + 2 * speed * seconds:
-            return
+        reach = REMOTE_MAX_STEP[ax] + 2 * speed * (time.monotonic() - self._read_t[ax] if moving else 0)
+        swapped = abs(new - old) > pulse and not moving and any(
+            place is not None and abs(new - place) <= pulse for place in (other, self._zr_pos("R" if ax == "Z" else "Z")))
+        if not self._read_t[ax] or abs(new - old) <= reach and not swapped:
+            if self._doubt.pop(ax, None):
+                self.log(f"[POSITION] {ax} reads {new:+.4f} again: the wrong answer was thrown away")
+            return True
+        last, reads, since = self._doubt.get(ax, (new, 0, time.monotonic()))
+        if not reads:
+            self.log(f"[POSITION] {ax} reads {new:+.4f} instead of {old:+.4f} {ZR_UNIT[ax]}: not believed yet, reading again")
+        if abs(new - last) > reach:            # wrong in another way: count again
+            reads, since = 0, time.monotonic()
+        self._doubt[ax] = new, reads + 1, since
+        if reads + 1 < JUMP_READS or swapped and time.monotonic() - since < ZR_LOST_S:
+            return False
+        del self._doubt[ax]
+        self._jumped(ax, old, new)
+        return True
+
+    def _jumped(self, ax, old: float, new: float):
         was_on = self._remote_on["Z/R"]
         self._zr_restarted()
         if was_on:                     # a remote step under way has a target from the old zero
@@ -2077,9 +2102,10 @@ class PearlStageGUI(tk.Tk):
                         old_api = True
                         self.log("[API] onway-3-axis-long-range is too old: a Z/R controller that hangs will not come "
                                  "back, and Stop will not reach it. Use its branch fix/mcc4-hang (INSTALL.md).")
-                    for ax in ZR_AXES:
-                        if ax in good:
-                            self._check_jump(ax, good[ax]["position"] / ZR_PULSES_PER_UNIT)
+                    zr = {ax: good[ax]["position"] / ZR_PULSES_PER_UNIT for ax in ZR_AXES if ax in good}
+                    for ax, new in zr.items():
+                        if not self._believe(ax, new, zr.get("R" if ax == "Z" else "Z")):
+                            del good[ax]               # counts as not readable: shown with "?", and nobody steps
                     self._publish_read(t, good)
                     for ax, st in good.items():
                         if ax in ("X", "Y"):

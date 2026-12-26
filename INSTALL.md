@@ -89,7 +89,7 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
   rest; `xy_speed` in the status shows it (`set` is `null` if a controller did not take it) and the possible `range`.
   X and Y also need a confirmed position. Lock and every Stop button switch both off; `stop_all` leaves them on.
   In the status, `stops` counts every Stop: a step asked for before one is refused, and a program should end its run when
-  the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps or it cannot
+  the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps (three reads in a row; a single wrong answer is thrown away and logged) or it cannot
   be read for 2 s: Remote Z/R goes off, and heights noted before are void. A position is `null` and `ok` false while an
   axis cannot be read or did not connect; no axis takes a step then (`[ZR] enabled = false` if there is none). `stop_all` answers 502 with `error` when a Stop was not confirmed: use Stop All in the window.
 

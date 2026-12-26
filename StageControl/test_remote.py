@@ -558,7 +558,7 @@ class StopsAndFaults(Window):
         self.app.api.call("setZero", axis="z", value=0)
         self.wait(0.5)
         self.doCleanups()
-        self.wait(0.3)
+        self.until(lambda: self.app._shown("Z") == 0, 6)
         now = self.status()
         self.assertNotEqual(now["z_run"], start)
         self.assertEqual(now["remote_axes"], ["X", "Y"])
@@ -576,6 +576,79 @@ class StopsAndFaults(Window):
             self.doCleanups()
             self.wait(0.3)
             self.assertEqual(self.status()["z_run"], lost["z_run"])
+
+    def answers(self, *wrong):
+        """The next reads of Z and R: {axis: mm or degrees instead of the real one}, one by one, then the real ones."""
+        left = list(wrong)
+
+        def read(real):
+            now = real()
+            for ax, value in (left.pop(0) if left else {}).items():
+                now[ax] = {**now[ax], "position": round(value * ps.ZR_PULSES_PER_UNIT)}
+            return now
+        self.fault("positions", read)
+        return left
+
+    def watch(self, seconds=0.0, ready=None):
+        """Every position shown until ready() or for `seconds`: {axis: set of readings}, in the API and in the window."""
+        seen, end = {ax: set() for ax in ps.ZR_AXES}, time.monotonic() + seconds
+
+        def look():
+            for ax in ps.ZR_AXES:
+                seen[ax] |= {self.app._shown(ax), self.app.pos_var[ax].get()}
+            return ready() if ready else time.monotonic() > end
+        self.until(look)
+        return seen
+
+    def test_one_wrong_answer_is_thrown_away(self):
+        start = self.status()
+        for wrong in ({"r": 1.0}, {"r": 12.28}, {"z": -29.9}, {"z": 0.0, "r": 50}, {"z": 9, "r": 9}):
+            # The first is R with the place of Z, nearer than the longest step.
+            with self.subTest(wrong=wrong):
+                n = len(self.app._inputs)
+                left, sent = self.answers(wrong, wrong), []
+                with mock.patch.object(self.app.api, "move_to", lambda *a: sent.append(a)):
+                    self.until(lambda: len(left) == 1 and not all(self.app._read_ok.values()), 5)
+                    refused = self.app._remote_step("axis/rel", {"axis": "X", "delta": 0.1}, self.app._stop_gen)
+                    self.app._zr_step("R", 1.0, "REL")                       # a click in the window
+                    seen = self.watch(0.8)
+                self.assertIn("cannot be read", refused)
+                self.assertEqual(sent, [])
+                self.assertLessEqual(seen["Z"], {None, 1.0, "+1.0000", "+1.0000 ?"})
+                self.assertLessEqual(seen["R"], {None, 0.0, "+0.0000", "+0.0000 ?"})
+                now = self.status()
+                self.assertEqual((now["z_run"], now["stops"], now["remote_axes"], now["ok"]),
+                                 (start["z_run"], start["stops"], ["X", "Y", "Z", "R"], True))
+                said = [e["text"] for e in list(self.app._inputs)[n:] if "[POSITION]" in e["text"]]
+                self.assertEqual(len(said), 2 * len(wrong), said)
+                self.assertIn("thrown away", said[-1])
+                self.doCleanups()
+
+    def test_wrong_in_another_way_every_time(self):
+        start = self.status()["z_run"]
+        self.answers({"z": 9}, {"z": 5}, {"z": 13}, {"z": 2}, {"z": 7})
+        seen = self.watch(1.2)
+        self.assertLessEqual(seen["Z"], {None, 1.0, "+1.0000", "+1.0000 ?"})
+        self.assertEqual(self.status()["z_run"], start)
+
+    def test_a_jump_that_lasts_counts(self):
+        start = self.status()
+        self.answers(*[{"z": 5.0}] * 50)
+        self.watch(ready=lambda: self.app._shown("Z") == 5.0)
+        now = self.status()
+        self.assertNotEqual(now["z_run"], start["z_run"])
+        self.assertEqual(now["remote_axes"], ["X", "Y"])
+        self.assertTrue(any("Z jumped from +1.0000 to +5.0000" in e["text"] for e in self.app._inputs))
+
+    def test_r_with_the_place_of_z_has_to_last_longer(self):
+        start = self.status()["z_run"]
+        self.answers(*[{"r": 1.0}] * 8)
+        self.assertNotIn(1.0, self.watch(1.5)["R"])
+        self.assertEqual(self.status()["z_run"], start)
+        self.doCleanups()
+        self.app.api.call("setZero", axis="z", value=0)                      # both at 0 after a restart: true after a while
+        self.app.api.call("setZero", axis="r", value=0)
+        self.until(lambda: (self.app._shown("Z"), self.app._shown("R")) == (0.0, 0.0), 6)
 
     def test_switch_clicked_during_a_restart(self):
         self.remote(False, "Z/R")
