@@ -98,6 +98,8 @@ REMOTE_WAIT_S = 3.0           # a request the window could not take by then is d
 JUMP_READS = 3                # Z or R somewhere else all at once: only this many reads in a row make it true
 MQTT_GAP_S, MQTT_REPEAT_S = 0.2, 5.0   # at most this often while something changes; again this often when nothing does
 ZR_LOST_S = 2.0               # Z/R not readable for longer: its controller may have restarted
+ZR_SAME_READS = 5             # back again: this many reads in a row must give the Z and R from before the loss
+ZR_AWAY_MAX_S = 300           # away for longer: somebody may have worked on it, Remote Z/R goes off
 
 # ---------------------------------------------------------------------------
 # Z / R (MCC-4)
@@ -377,14 +379,21 @@ class MqttPublisher:
 
 class MovesNotedApi(StageApi):
     """Notes when each axis was last told to move, by hand or not. inf = being told right now."""
+    # The bridge's answers for a command that never left it: it waited behind a call that hung (src/mcc4.js).
+    NOT_SENT = ("MCC-4 helper is not running", "Cancelled by stop")
+
     def call(self, cmd, timeout=5.0, **args):
         if cmd not in ("moveTo", "moveBy", "hold"):
             return super().call(cmd, timeout, **args)
-        self.told[args["axis"]] = math.inf
+        before, self.told[args["axis"]] = self.told[args["axis"]], math.inf
+        sent = True
         try:
             return super().call(cmd, timeout, **args)
+        except StageError as e:
+            sent = not str(e).startswith(self.NOT_SENT)
+            raise
         finally:
-            self.told[args["axis"]] = time.monotonic()
+            self.told[args["axis"]] = time.monotonic() if sent else before
 
     def __init__(self, *args, **kwargs):
         self.told = dict.fromkeys("xyzr", 0.0)
@@ -435,6 +444,8 @@ class PearlStageGUI(tk.Tk):
         self._read_done = 0.0                  # when the last reading came in, good or not
         self._read_at = None                   # Unix time of the last read the controllers answered
         self._doubt = {}                       # Z or R -> (reading that is not believed yet, reads in a row, since)
+        self._zr_good = None                   # the last read of both Z and R: when, where, was anything moving, which Stop was the last
+        self._lost = None                      # while Z/R is away, or back and not checked yet: since, gone (a real loss), off, same
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
         self._zr_steps, self._zr_wait = {}, set()   # steps not sent yet; axes that sent one just now
@@ -594,7 +605,8 @@ class PearlStageGUI(tk.Tk):
             if axis in ("X", "Y"):
                 self._resend_speed.add(axis)
             else:
-                self._zr_restarted()
+                with self._read_lock:
+                    self._lost = {**(self._lost or self._loss()), "gone": True, "same": 0}
             self._set_status(f"{axis}: reconnected. Check the position before moving.")
             self.log(f"[API] {axis} reconnected")
         elif ev == "positionLost" and axis in ("X", "Y"):
@@ -1391,8 +1403,68 @@ class PearlStageGUI(tk.Tk):
         """Seen moving, or told to move after the last read was asked for."""
         return self._busy[ax] or bool(self.api) and self.api.told[ax.lower()] >= self._read_t[ax]
 
+    @staticmethod
+    def _loss() -> dict:
+        return dict(since=time.monotonic(), gone=False, off=False, same=0)
+
+    def _checking(self) -> bool:
+        """Z/R was lost, and it is not known yet whether its heights still hold."""
+        lost = self._lost
+        return bool(lost and lost["gone"] and not lost["off"])
+
+    def _watch_link(self, t, gen, good):
+        """After every read, before it is published. good: the axes that could be read, asked for at t; gen: _stop_gen then.
+        After a lost link Remote Z/R stays on only if Z and R read the same as before, nothing moved and nobody pressed Stop."""
+        at = {ax: good[ax]["position"] for ax in ZR_AXES if ax in good}
+        whole, before = all(ax in at or not self.conn[ax] for ax in ZR_AXES), self._checking()
+        with self._read_lock:
+            if self._lost is None and not whole:
+                self._lost = self._loss()
+            lost = self._lost
+            if lost and not lost["gone"]:
+                if whole:                      # a short one
+                    lost = self._lost = None
+                elif time.monotonic() - lost["since"] > ZR_LOST_S:
+                    lost["gone"] = True
+            if lost is None:
+                self._zr_good = dict(t=t, gen=gen, at=at, busy=any(st.get("busy") for st in good.values()))
+        if lost is None or not lost["gone"]:
+            return
+        if not before and self._checking():
+            self.log(f"[POSITION] Z/R could not be read for {ZR_LOST_S:g} s")
+        if not lost["off"]:
+            why = self._why_off(lost, at)
+            if why:
+                self._zr_restarted()
+                self.log(f"[POSITION] Z/R was lost, {why}: Remote Z/R is off. Check the height")
+        lost["same"] = lost["same"] + 1 if whole else 0
+        if whole and (lost["off"] or lost["same"] >= ZR_SAME_READS):
+            if not lost["off"]:
+                self._set_status("Z/R is back and reads the same as before.")
+                self.log(f"[POSITION] Z/R is back and read the same as before {ZR_SAME_READS} times: its heights still hold")
+            self._lost = None
+
+    def _why_off(self, lost, at) -> str:
+        """Why the heights from before the loss cannot be trusted, or ''. at: what could be read now."""
+        before = self._zr_good
+        if before is None or not any(before["at"].values()):
+            return "and a restart could not be told from it (Z and R were 0)"
+        if before["busy"] or any(told >= before["t"] for told in self.api.told.values()):
+            return "with a move under way"
+        if self._stop_gen != before["gen"]:
+            return "and Stop, Lock or a release came meanwhile"
+        if time.monotonic() - lost["since"] > ZR_AWAY_MAX_S:
+            return f"for more than {ZR_AWAY_MAX_S:g} s"
+        for ax, pulses in at.items():
+            old = before["at"].get(ax)
+            if old is None or abs(pulses - old) > 1:
+                return f"{ax} reads {pulses / ZR_PULSES_PER_UNIT:+.4f} now" + ("" if old is None else f" instead of {old / ZR_PULSES_PER_UNIT:+.4f}")
+        return ""
+
     def _zr_restarted(self):
         """The Z/R controller may count from another zero now. Any thread; update_positions repaints the switch."""
+        if self._lost:
+            self._lost["off"] = True
         with self._input_lock:
             self._z_run = f"{time.time():.3f}"
             self._remote_on["Z/R"] = False
@@ -1405,7 +1477,7 @@ class PearlStageGUI(tk.Tk):
         """Readout and limits as shown in this window, in mm (R in degrees)."""
         data, limits = {}, {}
         with self._read_lock:
-            ok, read_at = self._contact and not self._unread(), self._read_at
+            ok, read_at = self._contact and not self._unread() and not self._checking(), self._read_at
             for ax in ("X", "Y", "Z", "R"):
                 data[f"{ax}_position"], data[f"{ax}_busy"] = self._shown(ax), self._moving(ax)
         for ax in ZR_AXES:
@@ -1487,6 +1559,8 @@ class PearlStageGUI(tk.Tk):
             return "stopped before the step was made"
         if unread:
             return f"{unread} cannot be read: no remote steps until that works again"
+        if self._checking():
+            return "Z/R was lost and is back, its place is being checked: no remote steps yet, ask again"
         if here is None or not self._contact:
             return f"{ax} is not connected"
         if ax not in ZR_AXES and (not self._xy_known[ax] or not self.cfg.get(f"limits_{ax.lower()}")):
@@ -2114,13 +2188,12 @@ class PearlStageGUI(tk.Tk):
 
     def _poll_positions(self):
         zr_error = mistake = ""                        # why Z or R could not be read; X and Y tell it by an event
-        failures, lost_t = 0, None                     # lost_t: since when Z or R cannot be read
-        old_api = False
+        failures, old_api = 0, False
         while not self._closing.is_set():
             while self._resend_speed:
                 self._apply_speed(self._resend_speed.pop())
             if self.api and any(self.conn.values()):
-                t, good = time.monotonic(), {}
+                t, gen, good = time.monotonic(), self._stop_gen, {}
                 try:
                     answer = self.api.positions()
                     good = {name.upper(): st for name, st in answer.items() if "position" in st}
@@ -2136,6 +2209,7 @@ class PearlStageGUI(tk.Tk):
                     for ax, new in zr.items():
                         if not self._believe(ax, new, zr.get("R" if ax == "Z" else "Z")):
                             del good[ax]               # counts as not readable: shown with "?", and nobody steps
+                    self._watch_link(t, gen, good)
                     self._publish_read(t, good)
                     for ax, st in good.items():
                         if ax in ("X", "Y"):
@@ -2154,19 +2228,12 @@ class PearlStageGUI(tk.Tk):
                     if not isinstance(e, StageError) and mistake != repr(e):
                         mistake = repr(e)
                         self.log(f"[ERR] Reading the positions: {mistake}")
+                    self._watch_link(t, gen, good)
                     self._publish_read(t, good)
                     failures += 1
                     if failures == 20:
                         self._contact = False
                         self._set_status("Lost contact with the stage API. Restart the program.")
-                if all(ax in good or not self.conn[ax] for ax in ZR_AXES):
-                    lost_t = None
-                elif lost_t is None:
-                    lost_t = time.monotonic()
-                elif time.monotonic() - lost_t > ZR_LOST_S:
-                    lost_t = math.inf                  # once
-                    self._zr_restarted()
-                    self.log(f"[POSITION] Z/R could not be read for {ZR_LOST_S:g} s: check the height")
             self._closing.wait(POLL_INTERVAL_S)
 
     def _publish_state(self, x_mm, y_mm):

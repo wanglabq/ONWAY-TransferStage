@@ -2,7 +2,7 @@
 
 The bridge starts it as [ZR] python + python_args. The counters live in a file, as the real ones live in
 the controller, so they outlast a helper that is ended and started again. Faults are asked for by files in
-the folder FAKE_MCC4: "hang" (the next call never returns), "zero" (the counters restart at 0).
+the folder FAKE_MCC4: "hang" (the next reading never returns), "hang move" (the next move does not), "zero" (the counters restart at 0).
 """
 import importlib.util
 import json
@@ -48,6 +48,8 @@ class Controller(helper._FakeSp):
         return super().MoCtrCard_GetAxisPos(ax, buf)
 
     def MoCtrCard_MCrlAxisAbsMove(self, ax, value):
+        if asked("hang move"):
+            time.sleep(60)
         result = super().MoCtrCard_MCrlAxisAbsMove(ax, value)
         self._keep()
         return result

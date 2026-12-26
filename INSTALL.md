@@ -91,8 +91,11 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
   A step asked for while a reading is late waits for it, up to 3 s, and is dropped (503) if none comes.
   In the status, `read_at` is the Unix time at which the controllers last answered, and `auto_zero` is `running`, `done`,
   `stopped`, `needed`, `ok` (not needed) or `off` (X and Y not connected). `stops` counts every Stop: a step asked for before one is refused, and a program should end its run when
-  the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps (three reads in a row; a single wrong answer is thrown away and logged) or it cannot
-  be read for 2 s: Remote Z/R goes off, and heights noted before are void. A position is `null` and `ok` false while an
+  the number changes. `z_run` changes at every start and when the Z/R controller restarts, its readout jumps (three reads in a row; a single wrong answer is thrown away and logged) or it was lost: Remote Z/R goes off, and heights noted before are void. Lost means that it reconnected
+  or could not be read for 2 s. **Exception:** `z_run` and Remote Z/R stay as they are if Z and R read exactly the same as before
+  five times in a row, were not both 0, nothing was moving or was moved (a step that was refused before it reached the controller does not count), and nobody pressed Stop or Lock or let go of a button since the last good read, all within
+  5 minutes. Until that is certain `ok` is false and every remote step is refused, so a program can wait for `ok` and compare `z_run`. It
+  must not send `stop_all` meanwhile: that counts as a Stop. A position is `null` and `ok` false while an
   axis cannot be read or did not connect; no axis takes a step then (`[ZR] enabled = false` if there is none). `stop_all` answers 502 with `error` when a Stop was not confirmed: use Stop All in the window.
 
 ## 5. Check the installation without hardware (optional)

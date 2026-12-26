@@ -636,14 +636,16 @@ class StopsAndFaults(Window):
         self.wait(0.5)
         self.doCleanups()
         self.until(lambda: self.app._shown("Z") == 0, 6)
+        self.app.api.call("setZero", axis="r", value=0)
+        self.until(lambda: self.app._shown("R") == 0, 6)
         now = self.status()
         self.assertNotEqual(now["z_run"], start)
         self.assertEqual(now["remote_axes"], ["X", "Y"])
 
         self.wait(1)
         self.remote(True, "Z/R")
-        with mock.patch.object(ps, "ZR_LOST_S", 0.5, create=True):
-            self.fault("positions", no_zr)
+        with mock.patch.object(ps, "ZR_LOST_S", 0.5):
+            self.fault("positions", no_zr)             # both were at 0, as after a restart: nobody can tell
             self.wait(1)
             lost = self.status()
             self.assertEqual(lost["remote_axes"], ["X", "Y"])
@@ -653,6 +655,19 @@ class StopsAndFaults(Window):
             self.doCleanups()
             self.wait(0.3)
             self.assertEqual(self.status()["z_run"], lost["z_run"])
+
+            self.app.api.move_to("z", 0.2)
+            self.still()
+            self.wait(1)
+            self.remote(True, "Z/R")
+            start = self.status()["z_run"]
+            self.fault("positions", no_zr)             # at another height it can be told
+            self.wait(1)
+            self.assertFalse(self.status()["ok"])
+            self.doCleanups()
+            self.until(lambda: self.status()["ok"], 3)
+            now = self.status()
+            self.assertEqual((now["z_run"], now["remote_axes"]), (start, ["X", "Y", "Z", "R"]))
 
     def answers(self, *wrong):
         """The next reads of Z and R: {axis: mm or degrees instead of the real one}, one by one, then the real ones."""
@@ -780,8 +795,11 @@ class StopsAndFaults(Window):
 
         self.remote(True, "Z/R")
         self.app._on_api_event({"event": "reconnected", "axis": "z"})
-        self.assertNotEqual(self.status()["z_run"], now["z_run"])
-        self.assertIn("Remote Z/R is off", self.step("Z", 0.01)[1]["error"])
+        self.assertIn("being checked", self.step("Z", 0.01)[1]["error"])     # R is not at 0: it can be told
+        self.until(lambda: self.status()["ok"], 3)
+        self.assertEqual(self.status()["z_run"], now["z_run"])
+        self.app._remote_zr_t = 0.0
+        self.assertEqual(self.step("Z", 0.01)[0], 200)
 
     def test_answer_when_the_window_is_late(self):
         patch = mock.patch.object(ps, "REMOTE_WAIT_S", 0.3)
@@ -873,6 +891,10 @@ class LostLink(Window):
         cls.faults.cleanup()
 
     def setUp(self):
+        for fault in os.listdir(self.faults.name):
+            if fault != "counters":
+                os.remove(os.path.join(self.faults.name, fault))
+        self.until(lambda: all(self.app._read_ok.values()) and not self.app._lost, 20)
         self.app.api.move_to("z", 12.0)
         self.app.api.move_to("r", -29.9)
         self.until(lambda: (self.app._shown("Z"), self.app._shown("R")) == (12.0, -29.9))
@@ -898,7 +920,7 @@ class LostLink(Window):
         late = threading.Thread(target=move)
         late.start()
         self.until(lambda: self.app._shown("Z") is None)
-        self.assertIn("cannot be read", self.step("Z", 0.01)[1]["error"])
+        self.assertEqual(self.step("Z", 0.01)[0], 409)
         self.until(lambda: self.app._shown("Z") is not None, 20)
         self.assertLess(time.monotonic() - start, 15)
         late.join()
@@ -906,6 +928,116 @@ class LostLink(Window):
         self.wait(0.5)
         self.assertEqual((self.app._shown("Z"), self.app._shown("R")), (12.0, -29.9))      # that move is not made late
         self.assertEqual(self.web("command/stop_all", {})[0], 200)                          # Stop reaches it again
+
+    def lose(self, meanwhile=None):
+        """The DLL hangs at rest; meanwhile() while Z/R is away. -> status before, statuses until all can be read again."""
+        before, seen = self.status(), []
+        self.cause("hang")
+        self.until(lambda: self.app._shown("Z") is None)
+        if meanwhile:
+            meanwhile()
+        self.until(lambda: seen.append(self.status()) or self.app._lost is None, 20)
+        self.wait(0.3)
+        return before, seen
+
+    def test_remote_stays_on_when_all_is_as_before(self):
+        self.remote(True)
+        with mock.patch.object(ps, "ZR_SAME_READS", 15):                     # long enough to look at
+            before = self.status()
+            self.cause("hang")
+            self.until(lambda: self.app._shown("Z") is None)
+            for axis in "XZ":
+                self.assertIn("cannot be read", self.app._remote_step("axis/rel", {"axis": axis, "delta": 0.01}, self.app._stop_gen))
+            self.until(lambda: self.app._shown("Z") is not None, 20)
+            self.assertFalse(self.status()["ok"])                            # a program that waits for ok waits for the check
+            code, answer = self.step("Z", 0.01)
+            self.assertEqual(code, 409)
+            self.assertIn("being checked", answer["error"])
+            self.until(lambda: self.status()["ok"], 10)
+        after = self.status()
+        for same in ("z_run", "stops", "remote_axes", "run"):
+            self.assertEqual(after[same], before[same], same)
+        self.assertTrue(self.app.remote["Z/R"].get())
+        self.assertEqual(self.step("Z", -0.01)[0], 200)
+        self.until(lambda: self.app._shown("Z") == 11.99)
+        self.assertEqual(self.app._shown("R"), -29.9)
+
+    def test_a_step_that_never_left_is_not_under_way(self):
+        """In a release a step follows every half second: one of them nearly always waits behind the hang."""
+        before = self.status()
+        self.cause("hang")
+        code, answer = self.step("Z", -0.01)
+        self.assertEqual(code, 409)
+        self.assertIn("not running", answer["error"])
+        self.until(lambda: self.app._lost is None and self.app._shown("Z") is not None, 20)
+        after = self.status()
+        self.assertEqual((after["z_run"], after["remote_axes"], after["ok"]), (before["z_run"], before["remote_axes"], True))
+        self.assertEqual(self.app._shown("Z"), 12.0)
+
+    def test_a_wrong_answer_and_then_a_hang(self):
+        """25 Dec 2026, 21:49: R with the place of Z, then no answer for more than 2 s."""
+        left, before = [1, 1], self.status()
+
+        def swapped(real):
+            now = real()
+            if left and "position" in now["r"]:
+                left.pop()
+                now["r"] = {**now["r"], "position": now["z"]["position"]}
+            return now
+        self.fault("positions", swapped)
+        self.until(lambda: not left)
+        self.lose()
+        after = self.status()
+        self.assertEqual((after["z_run"], after["remote_axes"], after["ok"]), (before["z_run"], before["remote_axes"], True))
+        self.assertEqual(self.app._shown("R"), -29.9)
+
+    def off(self, meanwhile, why):
+        before, seen = self.lose(meanwhile)
+        after = self.status()
+        self.assertNotIn("Z", after["remote_axes"])
+        self.assertNotEqual(after["z_run"], before["z_run"])
+        self.assertFalse(self.app.remote["Z/R"].get())
+        self.assertFalse([s for s in seen if s["ok"] and "Z" in s["remote_axes"]])
+        self.assertTrue(any("Z/R was lost" in e["text"] and why in e["text"] for e in self.app._inputs), why)
+
+    def test_off_when_it_reads_something_else(self):
+        def counters(z):
+            with open(os.path.join(self.faults.name, "counters"), "w") as f:
+                json.dump([-29.9, z, 0.0, 0.0], f)
+        self.off(lambda: counters(12.0002), "Z reads +12.0002 now instead of +12.0000")
+
+    def test_off_when_the_counters_start_again(self):
+        def restart():
+            open(os.path.join(self.faults.name, "zero"), "w").close()
+        self.lose(restart)
+        self.until(lambda: self.app._shown("Z") == 0, 10)
+        after = self.status()
+        self.assertNotIn("Z", after["remote_axes"])
+        self.assertTrue(any("jumped" in e["text"] or "Z/R was lost" in e["text"] for e in self.app._inputs))
+
+    def test_off_when_somebody_pressed_stop_or_lock(self):
+        self.off(lambda: self.web("command/stop_all", {}), "Stop, Lock or a release")
+
+    def test_off_when_locked(self):
+        def lock():
+            self.app._toggle_lock()
+            self.app._toggle_lock()
+        self.off(lock, "Stop, Lock or a release")
+
+    def test_off_when_it_was_away_too_long(self):
+        with mock.patch.object(ps, "ZR_AWAY_MAX_S", 0.5):
+            self.off(None, "for more than")
+
+    def test_off_when_a_step_was_under_way(self):
+        open(os.path.join(self.faults.name, "hang move"), "w").close()
+        before = self.status()
+        code, answer = self.step("Z", -0.01)
+        self.assertRegex(answer["error"], "did not answer|may still move")
+        self.until(lambda: any("with a move under way" in e["text"] for e in self.app._inputs), 20)
+        self.until(lambda: self.app._lost is None, 20)
+        after = self.status()
+        self.assertNotIn("Z", after["remote_axes"])
+        self.assertNotEqual(after["z_run"], before["z_run"])
 
 
 if __name__ == "__main__":
