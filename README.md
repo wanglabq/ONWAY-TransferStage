@@ -44,6 +44,12 @@ If a program is closed, the others are still recorded, and it is picked up when 
 
 **Whose recording it is.** Fill in Flake, Project and Device before Start; all are optional. **Photo** takes the flake from the name of its Owl photo, **Device** takes project and device from the device's folder on the drive. *On stamp* is for flakes that hang there already. *Folder* shows the name that comes out. Project and device stay for the next recording, the flakes do not.
 
+**To Box.** Press **Sign in**: Box's own page opens in a private browser window. Sign in, grant access, close that window. While the recorder window stays open, every recording in *Save in* then goes to Box by itself: the pictures while you record, the tables after Stop, and recordings of the pickup program once they are finished. Each one is compared with Box (names and sizes) before it counts as done. Nothing is deleted or replaced there, except newer pages in `Stacks`. Other folders in *Save in* are not touched.
+
+- The sign-in is kept in memory only and ends with **Sign out** or when the window closes. The recorder never sees the password. Every person signs in with their own account, which needs access to the folder.
+- Recordings are always written to *Save in* first, so a lost connection costs nothing: the upload goes on later, also after the next sign-in.
+- It needs `rclone.exe` ([rclone.org](https://rclone.org/downloads/), tested with 1.76.1, nothing to install) in `Recorder`. Another place, or another folder than `Wang Lab AI/auto2Dtransfer` on Box: `recorder.ini`, section `[Box]`, `rclone` and `folder`.
+
 Each recording is one folder, `<date>_<time> manual pickup <flake> <project> <device>` (another text instead of `manual pickup` goes into *What*; the project is left out if the name gets longer than 80 characters):
 
 - `names.json`: `project`, `device`, `flake`, `flake_photo`, `on_the_stamp`, `device_folder`, `device_step`, in the same form as in the recordings of the pickup program (`wanglabq/auto-transfer`). An empty value means not given. The file is missing if nothing was filled in
@@ -54,4 +60,4 @@ Each recording is one folder, `<date>_<time> manual pickup <flake> <project> <de
 
 Every row also has the position and temperature at that moment. X and Y are in mm with the signs shown in the stage window. Rows are written once a second, so a crash loses about a second. If the folder cannot be written (network drive away, file open in Excel), rows wait in memory and are written later; pictures taken meanwhile are counted as missed.
 
-Test without hardware: `python -m unittest test_record` in `Recorder` (opens the window a few times).
+Test without hardware: `python -m unittest test_record test_box` in `Recorder` (opens the window a few times).
