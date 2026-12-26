@@ -655,6 +655,34 @@ class StopsAndFaults(Window):
         self.assertIn("may still move", answer["error"])
 
 
+class HomeAssistant(Window):
+    """What goes to MQTT. No broker: the sender is replaced."""
+
+    def setUp(self):
+        self.sent = []
+        sender = mock.Mock(publish=lambda state: self.sent.append((time.monotonic(), state)))
+        for name, value in (("mqtt", sender), ("_mqtt_t", 0.0), ("_mqtt_sent", None)):
+            patch = mock.patch.object(self.app, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_end_of_a_move_is_sent(self):
+        for n in range(1, 9):                          # moves of 0.1 to 0.8 s: the end falls anywhere between two messages
+            target = round(self.app._zr_pos("Z") + 0.05 * n, 4)
+            self.app.api.move_to("z", target)
+            self.until(lambda: self.app._shown("Z") == target)
+            self.wait(0.5)
+            self.assertEqual(self.sent[-1][1]["z_position"], target)
+        gaps = [b[0] - a[0] for a, b in zip(self.sent, self.sent[1:])]
+        self.assertGreaterEqual(min(gaps), ps.MQTT_GAP_S)
+
+    def test_it_is_repeated_when_nothing_changes(self):
+        with mock.patch.object(ps, "MQTT_REPEAT_S", 0.5):
+            self.wait(2.5)
+        self.assertIn(len(self.sent), (4, 5, 6))
+        self.assertEqual(self.sent[0][1], self.sent[-1][1])
+
+
 class LostLink(Window):
     """The bridge's real way to the Z/R controller, up to the vendor's DLL, which fake_mcc4.py replaces."""
 

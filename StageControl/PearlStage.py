@@ -94,6 +94,7 @@ REMOTE_MAX_STEP = {"X": 3.0, "Y": 3.0, "Z": 0.05, "R": 2.0}
 REMOTE_MAX_DOWN_MM = 0.01
 REMOTE_ZR_GAP_S = 0.4         # the MCC-4 stopped answering after many moves in a short time
 REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
+MQTT_GAP_S, MQTT_REPEAT_S = 0.2, 5.0   # at most this often while something changes; again this often when nothing does
 ZR_LOST_S = 2.0               # Z/R not readable for longer: its controller may have restarted
 
 # ---------------------------------------------------------------------------
@@ -443,7 +444,7 @@ class PearlStageGUI(tk.Tk):
         self._xy_restored = set()                   # first read since the start done
         self._remote_asked = queue.Queue()          # steps from other programs, run by the window's own thread
         self.api_state = {}
-        self.mqtt, self._mqtt_t = None, 0.0
+        self.mqtt, self._mqtt_t, self._mqtt_sent = None, 0.0, None
         self._key_jog, self._jog_restore, self._jog_speed = False, {}, 0.0
 
         # ---- Window ----
@@ -2116,11 +2117,11 @@ class PearlStageGUI(tk.Tk):
             m = self._motion.get(ax) or {}
             state[f"{k}_velocity"] = round(m.get("speed", 0.0), 4)
             state[f"{k}_acceleration"] = round(m.get("accel", 0.0), 4)
-        changed = state != self.api_state
         self.api_state = state
         now = time.monotonic()
-        if self.mqtt and changed and now - self._mqtt_t >= 0.2:
-            self._mqtt_t = now
+        # Compared with what was sent, not with the last look: the end of a move must not be left out.
+        if self.mqtt and now - self._mqtt_t >= (MQTT_GAP_S if state != self._mqtt_sent else MQTT_REPEAT_S):
+            self._mqtt_t, self._mqtt_sent = now, state
             self.mqtt.publish(state)
 
     @staticmethod
