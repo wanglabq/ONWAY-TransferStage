@@ -431,6 +431,7 @@ class PearlStageGUI(tk.Tk):
         self._read_ok = {"X": False, "Y": False, "Z": False, "R": False}   # the last read of the axis worked
         self._read_t = {"X": 0.0, "Y": 0.0, "Z": 0.0, "R": 0.0}   # when the last good read was asked for
         self._read_lock = threading.Lock()     # these four change together
+        self._read_at = None                   # Unix time of the last read the controllers answered
         self._doubt = {}                       # Z or R -> (reading that is not believed yet, reads in a row, since)
         self._motion = {"Z": {}, "R": {}}      # MCC-4 speed / accel parameters
         self._zr_gui_move = {"Z": False, "R": False}
@@ -1399,7 +1400,7 @@ class PearlStageGUI(tk.Tk):
         """Readout and limits as shown in this window, in mm (R in degrees)."""
         data, limits = {}, {}
         with self._read_lock:
-            ok = self._contact and not self._unread()
+            ok, read_at = self._contact and not self._unread(), self._read_at
             for ax in ("X", "Y", "Z", "R"):
                 data[f"{ax}_position"], data[f"{ax}_busy"] = self._shown(ax), self._moving(ax)
         for ax in ZR_AXES:
@@ -1408,7 +1409,7 @@ class PearlStageGUI(tk.Tk):
             pulses = self.cfg.get(f"limits_{ax.lower()}")
             limits[ax] = sorted(round(self._sign(ax) * p * self.pulse_mm[ax], 4) for p in pulses) if pulses else None
         return dict(ok=ok, device_id="onway_transfer_stage_pearl",
-                    timestamp=time.time(), run=self._run, z_run=self._z_run, stops=self.stops,
+                    timestamp=time.time(), read_at=read_at, auto_zero=self._zero_state(), run=self._run, z_run=self._z_run, stops=self.stops,
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
                     xy_speed=dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range) if self.speed_range else None,
@@ -1692,25 +1693,32 @@ class PearlStageGUI(tk.Tk):
                 self._zero = {"state": end, "text": " and ".join(axes), "at": time.strftime("%H:%M"), "since": time.monotonic()}
                 self._auto_zeroing.clear()
 
+    def _zero_state(self) -> str:
+        """Auto Zero: "running", "done" or "stopped" since the start; else "needed", "ok" (not needed) or "off" (no X/Y)."""
+        zero, unknown = self._zero, [ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]]
+        if zero["state"] == "done" and unknown and time.monotonic() - zero["since"] >= 2:      # the next read confirms it
+            return "needed"
+        return zero["state"] or ("needed" if unknown else "ok" if self.conn["X"] or self.conn["Y"] else "off")
+
     def _show_zero(self):
-        """The strip under Global, and the button: is Auto Zero running, finished, stopped, or needed?"""
-        zero, panel = self._zero, T["panel"]
-        unknown = [ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]]
-        if zero["state"] == "running":
+        """The strip under Global, and the button."""
+        zero, state, panel = self._zero, self._zero_state(), T["panel"]
+        if state == "running":
             m, s = divmod(int(time.monotonic() - zero["since"]), 60)
             look = f"AUTO ZERO IS RUNNING  ({m}:{s:02d})   {self._zero_step}   Keep the stage clear", ui.BUSY_BG, ui.UI_FG
-        elif zero["state"] == "done" and (not unknown or time.monotonic() - zero["since"] < 2):   # the next read confirms it
+        elif state == "done":
             look = f"AUTO ZERO FINISHED at {zero['at']}   0 is in the middle of {zero['text']}", T["accent3"], "white"
-        elif zero["state"] == "stopped":
+        elif state == "stopped":
             look = f"AUTO ZERO STOPPED at {zero['at']}, NOT FINISHED   Run it again when the stage is clear", T["accent2"], "white"
-        elif unknown:
-            look = f"Auto Zero needed: the position of {' and '.join(unknown)} is not confirmed", panel, T["accent2"]
-        elif self.conn["X"] or self.conn["Y"]:
+        elif state == "needed":
+            unknown = " and ".join(ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax])
+            look = f"Auto Zero needed: the position of {unknown} is not confirmed", panel, T["accent2"]
+        elif state == "ok":
             look = "Auto Zero not needed: the X/Y position is confirmed", panel, T["text_dim"]
         else:
             look = "X/Y not connected", panel, T["text_dim"]
         ui.show(self.zero_strip, text=look[0], bg=look[1], fg=look[2])
-        busy = zero["state"] == "running"
+        busy = state == "running"
         ui.show(self.autozero_btn, text="Zeroing..." if busy else "Auto Zero", bg=ui.BUSY_BG if busy else ui.UI_BG)
 
     def _stop_all_button(self):
@@ -2082,6 +2090,8 @@ class PearlStageGUI(tk.Tk):
     def _publish_read(self, t, good):
         """good: the axes that could be read, asked for at t. All others count as not readable."""
         with self._read_lock:
+            if good:
+                self._read_at = round(time.time() - (time.monotonic() - t), 3)
             for ax in self._read_ok:
                 self._read_ok[ax] = ax in good
                 if ax in good:

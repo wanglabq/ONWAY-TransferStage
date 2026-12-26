@@ -127,23 +127,26 @@ class AutoZeroStrip(Window):
 
     def strip(self):
         self.app._show_zero()
+        self.state = self.web("status")[1]["auto_zero"]
         return self.app.zero_strip.cget("text"), str(self.app.zero_strip.cget("bg"))
 
     def test_strip(self):
         app, panel = self.app, ps.T["panel"]
         self.until(lambda: "needed: the position of X and Y" in self.strip()[0])
-        self.assertEqual(self.strip()[1], panel)
+        self.assertEqual((self.strip()[1], self.state), (panel, "needed"))
 
         app.auto_zero()                                        # stopped half way
         self.until(lambda: app._zero_step != "starting")
         text, colour = self.strip()
         self.assertIn("IS RUNNING", text)
+        self.assertEqual(self.state, "running")
         self.assertIn("X ", text)
         self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.ui.BUSY_BG, "Zeroing..."))
         app.stop_all()
         self.until(lambda: not app._auto_zeroing.is_set())
         text, colour = self.strip()
         self.assertIn("NOT FINISHED", text)
+        self.assertEqual(self.state, "stopped")
         self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.T["accent2"], "Auto Zero"))
 
         app.auto_zero()                                        # to the end
@@ -153,11 +156,15 @@ class AutoZeroStrip(Window):
         self.until(lambda: all(app._xy_known.values()))
         text, colour = self.strip()
         self.assertIn("FINISHED at", text)
+        self.assertEqual(self.state, "done")
         self.assertIn("X and Y", text)
         self.assertEqual(colour, ps.T["accent3"])
 
         app._xy_position_lost("Y")                             # green must not outlive the zero
-        self.assertEqual(self.strip(), ("Auto Zero needed: the position of Y is not confirmed", panel))
+        with mock.patch.object(app, "_track_xy"):              # the simulator would confirm it again at the next read
+            app._xy_known["Y"] = False
+            self.assertEqual(self.strip(), ("Auto Zero needed: the position of Y is not confirmed", panel))
+            self.assertEqual(self.state, "needed")
 
     def test_unexpected_error_is_not_running_for_ever(self):
         app = self.app
@@ -506,6 +513,20 @@ class StopsAndFaults(Window):
                 self.assertEqual(self.app.pos_var["Z"].get(), "+1.0000")
                 self.assertEqual(self.step("X", 0.01)[0], 200)
                 self.still()
+
+    def test_time_of_the_reading(self):
+        self.wait(0.3)
+        self.assertLess(time.time() - self.status()["read_at"], 1)
+        self.fault("positions", lambda real: {**real(), "z": {"error": "no answer"}})
+        self.wait(1)
+        self.assertLess(time.time() - self.status()["read_at"], 1)           # of X, Y and R; Z itself is null
+        self.doCleanups()
+
+        def nothing(real):
+            raise ps.StageError("no answer")
+        self.fault("positions", nothing)
+        self.wait(1.5)
+        self.assertGreater(time.time() - self.status()["read_at"], 1.4)
 
     def test_axis_left_out(self):
         def left_out(real):
