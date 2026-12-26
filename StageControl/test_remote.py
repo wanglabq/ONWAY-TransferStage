@@ -682,6 +682,30 @@ class HomeAssistant(Window):
         self.assertIn(len(self.sent), (4, 5, 6))
         self.assertEqual(self.sent[0][1], self.sent[-1][1])
 
+    def test_what_cannot_be_read_is_null(self):
+        self.app.api.move_to("z", 1.0)
+        self.until(lambda: self.app._shown("Z") == 1.0)
+        self.wait(0.5)
+        last = self.sent[-1][1]
+        self.assertEqual((last["x_position"], last["z_position"], last["z_velocity"]), (0.0, 1.0, 0.1))
+
+        self.fault("positions", lambda real: {**real(), "z": {"error": "no answer"}})
+        self.wait(0.8)
+        last = self.sent[-1][1]
+        self.assertIsNone(last["z_position"])                                # not the old 1.0
+        self.assertEqual((last["x_position"], last["r_position"]), (0.0, 0.0))
+        self.assertEqual(json.loads(json.dumps(last)), self.app.api_state)   # the same in /api/status
+        self.doCleanups()
+        self.setUp()
+        self.wait(0.8)
+        self.assertEqual(self.sent[-1][1]["z_position"], 1.0)
+
+        with mock.patch.dict(self.app.conn, X=False, Z=False):               # they did not answer at the start
+            self.wait(0.5)
+            last = self.sent[-1][1]
+            self.assertEqual([last[k] for k in ("x_position", "z_position", "z_velocity", "z_acceleration")], [None] * 4)
+            self.assertEqual((last["y_position"], last["r_velocity"]), (0.0, 0.5))
+
 
 class LostLink(Window):
     """The bridge's real way to the Z/R controller, up to the vendor's DLL, which fake_mcc4.py replaces."""

@@ -79,7 +79,7 @@ The window looks like the Transfer Star control panel (`ui_theme.py` holds the c
 - **Mirror X / Y:** reverse that axis in the position, the plot and the arrows. Remembered in `config.ini`. The status API and MQTT keep the motor's own sign.
 - **Z and R:** Position + Enter, Up / Down or `-` / `+` (click = step, hold = move), Speed and Acc (Enter, then confirm), Stop, Go to 0, Defaults (the `[ZR]` speeds).
 - **Keyboard Z (global, works while the microscope software has focus):** the same keys as the old program. Click `?` in the window for the list (Ctrl+Up/Down, Ctrl+. / Ctrl+, , Alt+NumLock combinations).
-- **Status API:** `http://<pc>:5000/api/status` returns `x/y/z/r_position` and `z/r_velocity`, `z/r_acceleration`. The same values go to MQTT.
+- **Status API:** `http://<pc>:5000/api/status` returns `x/y/z/r_position` and `z/r_velocity`, `z/r_acceleration`. The same values go to MQTT, at least every 5 s. An axis that is not connected or cannot be read is `null` (unknown in Home Assistant).
 - **Remote steps** (this PC only, for flake search, alignment and pickup): `GET /api/v1/status` and
   `POST /api/v1/command/axis/rel` with `{"axis": "X", "delta": 0.5}` (mm as shown, R in degrees), `axis/abs` with
   `position`, `stop_all`; same paths as the Transfer Star API. Every POST needs the header `X-Universal-Control: 1`.

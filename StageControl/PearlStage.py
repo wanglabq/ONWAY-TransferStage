@@ -2110,13 +2110,13 @@ class PearlStageGUI(tk.Tk):
             self._closing.wait(POLL_INTERVAL_S)
 
     def _publish_state(self, x_mm, y_mm):
-        state = {"x_position": round(x_mm, 4), "y_position": round(y_mm, 4)}
+        """For /api/status and MQTT, X and Y with the motor's own sign. None = not connected or not readable now."""
+        here = {"X": x_mm, "Y": y_mm, "Z": self._zr_pos("Z"), "R": self._zr_pos("R")}
+        state = {f"{ax.lower()}_position": None if self._shown(ax) is None else round(mm, 4) for ax, mm in here.items()}
         for ax in ZR_AXES:
-            k = ax.lower()
-            state[f"{k}_position"] = round(self._zr_pos(ax), 4)
-            m = self._motion.get(ax) or {}
-            state[f"{k}_velocity"] = round(m.get("speed", 0.0), 4)
-            state[f"{k}_acceleration"] = round(m.get("accel", 0.0), 4)
+            m = (self._motion.get(ax) or {}) if self.conn[ax] else {}
+            for name, key in (("velocity", "speed"), ("acceleration", "accel")):
+                state[f"{ax.lower()}_{name}"] = round(m[key], 4) if key in m else None
         self.api_state = state
         now = time.monotonic()
         # Compared with what was sent, not with the last look: the end of a move must not be left out.
