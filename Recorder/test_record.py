@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import names as nm
+import PearlRecorder
 import record
 
 
@@ -66,7 +68,7 @@ def wait_for(test, what, seconds=12):
         time.sleep(0.02)
 
 
-class RecorderTest(unittest.TestCase):
+class Programs(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.dir.cleanup)
@@ -111,6 +113,8 @@ class RecorderTest(unittest.TestCase):
         with open(os.path.join(rec.folder, name), encoding="utf-8-sig", newline="") as f:
             return list(csv.DictReader(f))
 
+
+class RecorderTest(Programs):
     def test_everything_in_one_folder(self):
         self.stage.add("before the start", t=time.time() - 1)
         rec = self.start(name="flake: 3/4")
@@ -196,6 +200,143 @@ class RecorderTest(unittest.TestCase):
         os.rename(os.path.join(rec.folder, "gone"), os.path.join(rec.folder, "pictures"))
         n = rec.pictures.rows
         wait_for(self, lambda: rec.pictures.rows > n)
+
+
+    def test_names(self):
+        names = dict(project="P1", device="", flake="F1", on_the_stamp=["F2", "F3"])
+        rec = self.start(name="x")
+        rec.save_names(names, nm.line(names))
+        self.recorder.stop()
+        with open(os.path.join(rec.folder, "names.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), names)
+        self.assertIn("Names: project P1, flake F1, on_the_stamp F2, F3", [r["text"] for r in self.table(rec, "inputs.csv")])
+
+    def test_names_that_cannot_be_written(self):
+        rec = self.start()
+        os.mkdir(os.path.join(rec.folder, "names.json"))      # a folder of that name is in the way
+        rec.save_names(dict(flake="F1"), "Names: flake F1")
+        before = rec.pictures.rows
+        wait_for(self, lambda: rec.pictures.rows > before)
+        self.recorder.stop()
+        text = [r["text"] for r in self.table(rec, "inputs.csv")]
+        self.assertIn("Names: flake F1", text)
+        self.assertTrue(any(t.startswith("names.json could not be written") for t in text))
+
+
+class NamesTest(unittest.TestCase):
+    def test_flake_from_its_photo(self):
+        for name, flake in (("26-12-23_BN2_Flake4_M100_BoLeft_7X_10Y_.JPG", "26-12-23_BN2_Flake4"),
+                            ("Darkfield 26-12-23_BN2_Flake12.jpg", "26-12-23_BN2_Flake12"),
+                            ("261223_BN_a2_003_F04_M5.jpg", "261223_BN_a2_003_F04"), ("graphite7_M50_.jpg", "graphite7")):
+            self.assertEqual(nm.flake_of(os.path.join("W:", "Flakes", name)), flake)
+
+    def test_device_from_its_folder(self):
+        chip = r"W:\Collab_Projects\20260908tMoTe2\Thermoelectric_tMoTe2\ANM-23\ANM-23b"
+        self.assertEqual(nm.device_of(chip), ("20260908tMoTe2", "ANM-23b", chip, ""))
+        self.assertEqual(nm.device_of(chip + "_Dead\\11BottomTransfer"),
+                         ("20260908tMoTe2", "ANM-23b", chip + "_Dead", "11BottomTransfer"))
+        self.assertEqual(nm.device_of(r"D:\x\ANM-1")[:2], ("", "ANM-1"))
+        for wrong in (r"W:\Collab_Projects", r"W:\Collab_Projects\20260908tMoTe2", r"D:\two words", "W:\\"):
+            self.assertRaises(ValueError, nm.device_of, wrong)
+
+    def test_title(self):
+        names = dict(flake="26-12-23_BN2_Flake4", project="20260908tMoTe2", device="ANM-25b")
+        self.assertEqual(nm.title("manual pickup", names), "manual pickup 26-12-23_BN2_Flake4 20260908tMoTe2 ANM-25b")
+        self.assertEqual(nm.title("", {}), "")
+        self.assertEqual(nm.title("manual pickup", {**names, "project": "p" * 60}), "manual pickup 26-12-23_BN2_Flake4 ANM-25b")
+        self.assertEqual(nm.title("manual pickup", {**names, "device": "d" * 60, "project": ""}), "manual pickup 26-12-23_BN2_Flake4")
+        for names in ({}, names):
+            long = nm.title("w" * 200, names)
+            self.assertTrue(long.startswith("www") and long.endswith(names.get("flake", "")) and len(long) <= nm.LONGEST)
+
+
+class WindowTest(Programs):
+    """The window with the real recorder and pretended programs."""
+
+    def setUp(self):
+        super().setUp()
+        self.recorder.close()
+        with open(self.path("recorder"), "w", encoding="utf-8") as f:
+            f.write(f"[Recorder]\nfolder = {os.path.join(self.dir.name, 'out')}\npicture_every_s = 0.5\n"
+                    f"[Sources]\nstage_config = {self.path('stage')}\ntemp_config = {self.path('temp')}\n")
+        self.open()
+        self.addCleanup(self.shut)
+
+    def open(self):
+        self.window = PearlRecorder.RecorderWindow(self.path("recorder"))
+        self.recorder = self.window.recorder
+        self.until(lambda: all(s.ok for s in self.recorder.sources))
+
+    def shut(self):
+        if not self.window.closed:
+            for job in self.window.tk.splitlist(self.window.tk.call("after", "info")):
+                self.window.after_cancel(job)
+            self.window._close()
+
+    def until(self, what):
+        def look():
+            self.window.update()
+            return what()
+        wait_for(self, look)
+
+    def record(self):
+        w = self.window
+        w._start_stop()
+        self.until(lambda: w.recorder.active and not w.busy)
+        rec = w.rec
+        self.until(lambda: rec.pictures.rows and w.called.cget("text") == os.path.basename(rec.folder))
+        w._start_stop()
+        self.until(lambda: not w.recorder.active and not w.busy)
+        return rec
+
+    def names(self, rec):
+        with open(os.path.join(rec.folder, "names.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_a_named_recording_and_the_next_one(self):
+        w = self.window
+        photo = r"W:\Flakes\26-12-23_BN2_Flake4_M100_x_.JPG"
+        device = r"W:\Collab_Projects\20260908tMoTe2\T\ANM-25\ANM-25b"
+        with mock.patch.object(PearlRecorder.filedialog, "askopenfilename", return_value=photo.replace("\\", "/")):
+            w.photo_btn.invoke()
+        with mock.patch.object(PearlRecorder.filedialog, "askdirectory", return_value=(device + r"\11BottomTransfer").replace("\\", "/")):
+            w.device_btn.invoke()
+        w.on_stamp.set("26-12-01_BN1_Flake1, 26-12-02_Gr3_Flake2")
+        self.until(lambda: w.called.cget("text") == "<date>_<time> manual pickup 26-12-23_BN2_Flake4 20260908tMoTe2 ANM-25b")
+        rec = self.record()
+        self.assertTrue(os.path.basename(rec.folder).endswith(" manual pickup 26-12-23_BN2_Flake4 20260908tMoTe2 ANM-25b"))
+        self.assertEqual(self.names(rec), dict(
+            project="20260908tMoTe2", device="ANM-25b", flake="26-12-23_BN2_Flake4", flake_photo=photo,
+            on_the_stamp=["26-12-01_BN1_Flake1", "26-12-02_Gr3_Flake2"], device_folder=device, device_step="11BottomTransfer"))
+        self.assertEqual(tuple(self.names(rec)), nm.KEYS)
+        # The next one, also after the window was closed: same device, no old flake. Another device has no old folder.
+        self.assertEqual((w.flake.get(), w.on_stamp.get(), w.device.get()), ("", "", "ANM-25b"))
+        self.shut()
+        self.open()
+        w = self.window
+        self.assertEqual((w.names_now()["device_folder"], w.project.get(), w.flake.get()), (device, "20260908tMoTe2", ""))
+        w.device.set("ANM-26a")
+        w.flake.set("26-12-23_BN2_Flake4")
+        names = self.names(self.record())
+        self.assertEqual((names["device"], names["device_folder"], names["flake_photo"]), ("ANM-26a", "", ""))
+
+    def test_without_names(self):
+        rec = self.record()
+        self.assertTrue(os.path.basename(rec.folder).endswith(" manual pickup"))
+        self.assertFalse(os.path.exists(os.path.join(rec.folder, "names.json")))
+
+    def test_what_is_no_name(self):
+        w = self.window
+        for entry in w.name_entries[:4]:
+            entry.insert(0, "a/b")
+            self.assertEqual(entry.get(), "")
+        with mock.patch.object(PearlRecorder.filedialog, "askdirectory", return_value="W:/Collab_Projects/P1"):
+            w.device_btn.invoke()
+        self.assertIn("not the folder of a device", w.message)
+        with mock.patch.object(PearlRecorder.filedialog, "askopenfilename", return_value="W:/a photo.jpg"):
+            w.photo_btn.invoke()
+        self.assertIn("tells no flake", w.message)
+        self.assertEqual((w.device.get(), w.flake.get()), ("", ""))
 
 
 class TableTest(unittest.TestCase):

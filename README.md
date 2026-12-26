@@ -42,8 +42,11 @@ It only reads from the programs that are already open, so they stay in use as no
 
 If a program is closed, the others are still recorded, and it is picked up when it opens. The temperature program does not report its inputs, so they are found as changes: Enter without a new value is not recorded, several `+` presses within half a second appear as one change, a setpoint sent from Home Assistant looks the same as one typed in the window, and a setpoint changed on the controller's own panel is not seen.
 
-Each recording is one folder, `<date>_<time> <name>`:
+**Whose recording it is.** Fill in Flake, Project and Device before Start; all are optional. **Photo** takes the flake from the name of its Owl photo, **Device** takes project and device from the device's folder on the drive. *On stamp* is for flakes that hang there already. *Folder* shows the name that comes out. Project and device stay for the next recording, the flakes do not.
 
+Each recording is one folder, `<date>_<time> manual pickup <flake> <project> <device>` (another text instead of `manual pickup` goes into *What*; the project is left out if the name gets longer than 80 characters):
+
+- `names.json`: `project`, `device`, `flake`, `flake_photo`, `on_the_stamp`, `device_folder`, `device_step`, in the same form as in the recordings of the pickup program (`wanglabq/auto-transfer`). An empty value means not given. The file is missing if nothing was filled in
 - `inputs.csv`: time, seconds since Start, program, kind (`input` = you did it, `message` = what a program reported), axis, action, value, unit, text
 - `pictures.csv` and `pictures/`: the time of each picture and its file
 - `readings.csv`: position, temperature, setpoint and power whenever they change, at most 4 per second
@@ -51,4 +54,4 @@ Each recording is one folder, `<date>_<time> <name>`:
 
 Every row also has the position and temperature at that moment. X and Y are in mm with the signs shown in the stage window. Rows are written once a second, so a crash loses about a second. If the folder cannot be written (network drive away, file open in Excel), rows wait in memory and are written later; pictures taken meanwhile are counted as missed.
 
-Test without hardware: `python -m unittest test_record` in `Recorder`.
+Test without hardware: `python -m unittest test_record` in `Recorder` (opens the window a few times).

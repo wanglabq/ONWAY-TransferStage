@@ -186,6 +186,15 @@ class Recording:
         for table in self.tables:
             table.flush()
 
+    def save_names(self, names, line):
+        """In a file of its own and as a line of inputs.csv. A file that cannot be written never ends a recording."""
+        self.note("Recorder", line)
+        try:
+            with open(os.path.join(self.folder, "names.json"), "w", encoding="utf-8") as f:
+                json.dump(names, f, indent=2, ensure_ascii=False)
+        except OSError as e:
+            self.note("Recorder", f"names.json could not be written: {e.strerror or e}")
+
     def save_info(self):
         info = dict(program="Transfer Pearl Recorder", started=stamp(self.started),
                     stopped=stamp(self.stopped) if self.stopped else None,

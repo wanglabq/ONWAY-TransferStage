@@ -9,12 +9,14 @@ import configparser
 import ctypes
 import os
 import queue
+import re
 import shutil
 import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+import names as nm
 import record
 
 sys.path.insert(0, os.path.join(record.REPO, "StageControl"))
@@ -34,7 +36,12 @@ HELP = (
     "Keep these open: the Pearl Camera window (pictures), the stage window and the temperature window (inputs). "
     "Each has a line under Programs. If one is closed, the rest is still recorded, and it is picked up again when it opens.\n\n"
     "Pictures: one every so many seconds. Full keeps all camera pixels, 1600 px needs about a tenth of the space.\n\n"
+    "Whose recording it is: Photo takes the flake from the name of its Owl photo, Device takes project and device from the "
+    "device's folder on the drive. All of it can be typed too, and all of it is optional. On stamp: the flakes that hang there "
+    "already. Folder shows the name of the folder that Start makes. Project and device are kept for the next recording, the "
+    "flakes are not.\n\n"
     "In the folder:\n"
+    "names.json - flake, project, device, the flake's photo and the device's folder\n"
     "inputs.csv - every step, hold, typed position, speed, Stop, setpoint and setting, with its time\n"
     "pictures.csv - time of each picture, with the position and temperature at that moment\n"
     "readings.csv - position and temperature whenever they change\n"
@@ -77,8 +84,8 @@ class RecorderWindow(tk.Tk):
         self.closed = False
 
         self.title("TRANSFER PEARL RECORDER")
-        self.geometry("760x640")
-        self.minsize(760, 640)
+        self.geometry("760x740")
+        self.minsize(760, 740)
         self.configure(bg=T["bg"])
         icon = os.path.join(record.REPO, "MotionControl", "game.ico")
         if os.path.exists(icon):
@@ -88,7 +95,12 @@ class RecorderWindow(tk.Tk):
                 pass
         self.folder = tk.StringVar(self, cfg.get("Recorder", "folder", fallback=os.path.join(
             os.path.expanduser("~"), "Desktop", "transfer_pearl", "recordings")))
-        self.name = tk.StringVar(self)
+        self.name = tk.StringVar(self, nm.WHAT)
+        kept = {k: cfg.get("Names", k, fallback="") for k in ("project", "device", "device_folder", "device_step")}
+        self.flake, self.on_stamp = tk.StringVar(self), tk.StringVar(self)
+        self.project, self.device = (tk.StringVar(self, kept[k] if nm.NAME.fullmatch(kept[k]) else "") for k in ("project", "device"))
+        self.photo = {"flake": "", "flake_photo": ""}              # a photo or folder counts only for the name it was chosen with
+        self.place = {k: kept[k] for k in ("device", "device_folder", "device_step")}
         self.every = tk.StringVar(self, cfg.get("Recorder", "picture_every_s", fallback="2"))
         self.size = tk.StringVar(self, cfg.get("Recorder", "picture_size", fallback=SIZES[0][0]))
         if self.size.get() not in dict(SIZES):
@@ -124,23 +136,19 @@ class RecorderWindow(tk.Tk):
         self.browse_btn = ui.button(grid, "Browse", self._browse, 8)
         self.browse_btn.grid(row=0, column=2, padx=(6, 0))
         ui.button(grid, "Open", self._open_folder, 6).grid(row=0, column=3, padx=(4, 0))
-        ui.label(grid, "Name", anchor="w").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
-        self.name_entry = ui.entry(grid, self.name, 50, "label")
-        self.name_entry.grid(row=1, column=1, sticky="ew", pady=3)
-        ui.label(grid, "optional", "small", fg=T["text_dim"], anchor="w").grid(row=1, column=2, columnspan=2,
-                                                                               sticky="w", padx=6)
-        ui.label(grid, "Pictures", anchor="w").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.name_entries = self._names(grid)
+        ui.label(grid, "Pictures", anchor="w").grid(row=6, column=0, sticky="w", padx=(0, 8), pady=3)
         line = ui.frame(grid)
-        line.grid(row=2, column=1, columnspan=3, sticky="w", pady=3)
+        line.grid(row=6, column=1, columnspan=3, sticky="w", pady=3)
         ui.label(line, "one every").pack(side="left", padx=(0, 4))
         self.every_entry = ui.entry(line, self.every, 5, "label", "center")
         self.every_entry.pack(side="left")
         ui.label(line, "s").pack(side="left", padx=(4, 8))
-        self.locked = [self.folder_entry, self.browse_btn, self.name_entry, self.every_entry]
+        self.locked = [self.folder_entry, self.browse_btn, self.photo_btn, self.device_btn, *self.name_entries, self.every_entry]
         self._choices(line, self.every, RATES, 3)
         ui.label(line, "Size").pack(side="left", padx=(14, 6))
         self._choices(line, self.size, [name for name, _ in SIZES], 7)
-        for e in (self.folder_entry, self.name_entry, self.every_entry):
+        for e in (self.folder_entry, *self.name_entries, self.every_entry):
             e.bind("<Return>", lambda _e: self.focus_set())
 
         card = ui.card(main, row=1, column=0, sticky="ew", pady=(0, 4))
@@ -171,6 +179,44 @@ class RecorderWindow(tk.Tk):
         self.box = tk.Text(card, height=8, wrap="word", bg=ui.UI_BG, fg=ui.UI_FG, font=ui.font("small"), state="disabled")
         self.box.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
+    def _names(self, grid):
+        """Rows 1 to 5: whose recording it is. Only what can be a name can be typed, so Start never fails for it."""
+        one = (self.register(lambda text: not text or bool(nm.NAME.fullmatch(text))), "%P")
+        more = (self.register(lambda text: bool(re.fullmatch(r"[A-Za-z0-9_, -]*", text))), "%P")
+        entries = []
+
+        def field(parent, text, var, row, width=50, check=None):
+            ui.label(grid, text, anchor="w").grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+            e = ui.entry(parent, var, width, "label")
+            if check:
+                e.configure(validate="key", validatecommand=check)
+            entries.append(e)
+            return e
+        field(grid, "Flake", self.flake, 1, check=one).grid(row=1, column=1, sticky="ew", pady=3)
+        self.photo_btn = ui.button(grid, "Photo", self._choose_photo, 8)
+        self.photo_btn.grid(row=1, column=2, padx=(6, 0))
+        field(grid, "On stamp", self.on_stamp, 2, check=more).grid(row=2, column=1, sticky="ew", pady=3)
+        ui.label(grid, "flakes already there", "small", fg=T["text_dim"], anchor="w").grid(
+            row=2, column=2, columnspan=2, sticky="w", padx=6)
+        both = ui.frame(grid)
+        both.grid(row=3, column=1, sticky="ew", pady=3)
+        both.grid_columnconfigure((0, 2), weight=1)
+        field(both, "Project", self.project, 3, 20, one).grid(row=0, column=0, sticky="ew")
+        ui.label(both, "Device").grid(row=0, column=1, padx=8)
+        e = ui.entry(both, self.device, 20, "label")
+        e.configure(validate="key", validatecommand=one)
+        e.grid(row=0, column=2, sticky="ew")
+        entries.append(e)
+        self.device_btn = ui.button(grid, "Device", self._choose_device, 8)
+        self.device_btn.grid(row=3, column=2, padx=(6, 0))
+        field(grid, "What", self.name, 4).grid(row=4, column=1, sticky="ew", pady=3)
+        ui.label(grid, "such as dome pickup", "small", fg=T["text_dim"], anchor="w").grid(
+            row=4, column=2, columnspan=2, sticky="w", padx=6)
+        ui.label(grid, "Folder", anchor="w").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.called = ui.label(grid, "", "small", fg=T["text_dim"], anchor="w")
+        self.called.grid(row=5, column=1, columnspan=3, sticky="ew", pady=3)
+        return entries
+
     def _choices(self, parent, var, names, width):
         buttons = {}
         for name in names:
@@ -191,6 +237,38 @@ class RecorderWindow(tk.Tk):
         path = filedialog.askdirectory(initialdir=self.folder.get(), title="Folder for the recordings")
         if path:
             self.folder.set(os.path.normpath(path))
+
+    def _choose_photo(self):
+        path = filedialog.askopenfilename(title="Owl photo of the flake", filetypes=(
+            ("Photos", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"), ("All files", "*.*")))
+        if path:
+            flake = nm.flake_of(path)
+            if not nm.NAME.fullmatch(flake):
+                self.message = "The name of that photo tells no flake. Type the flake."
+                return
+            self.flake.set(flake)
+            self.photo = {"flake": flake, "flake_photo": os.path.normpath(path)}
+
+    def _choose_device(self):
+        path = filedialog.askdirectory(title="Folder of the device, or of its step (such as 11BottomTransfer)")
+        if path:
+            try:
+                project, device, folder, step = nm.device_of(path)
+            except ValueError as e:
+                self.message = f"{e} Choose the folder that has the device's name."
+                return
+            self.project.set(project or self.project.get())
+            self.device.set(device)
+            self.place = dict(device=device, device_folder=folder, device_step=step)
+
+    def names_now(self):
+        """names.json of a recording that starts now."""
+        flake, device = self.flake.get(), self.device.get()
+        photo = self.photo["flake_photo"] if flake and flake == self.photo["flake"] else ""
+        place = self.place if device and device == self.place["device"] else {}
+        return {"project": self.project.get(), "device": device, "flake": flake, "flake_photo": photo,
+                "on_the_stamp": re.findall(r"[^\s,]+", self.on_stamp.get()),
+                "device_folder": place.get("device_folder", ""), "device_step": place.get("device_step", "")}
 
     def _open_folder(self):
         path = self.rec.folder if self.rec else self.folder.get().strip()
@@ -229,8 +307,15 @@ class RecorderWindow(tk.Tk):
                 "\n\nIt will be added as soon as it is there. Start anyway?", parent=self):
             return
         self._save_settings(folder, every)
-        name, size = self.name.get(), dict(SIZES)[self.size.get()]
-        self._work("Starting...", lambda: self.recorder.start(folder, name, every, size), self._started)
+        names, size = self.names_now(), dict(SIZES)[self.size.get()]
+        name = nm.title(self.name.get().strip(), names)
+
+        def start():
+            rec = self.recorder.start(folder, name, every, size)
+            if any(names.values()):
+                rec.save_names(names, nm.line(names))
+            return rec
+        self._work("Starting...", start, self._started)
 
     def _started(self, rec):
         self.rec, self._drawn, self.message = rec, 0, ""
@@ -244,6 +329,8 @@ class RecorderWindow(tk.Tk):
             self._keep_awake(False)
             self.rec = rec
             self.message = rec.problem or f"Saved in {rec.folder}"
+            self.flake.set("")               # an old flake must not get into the next recording
+            self.on_stamp.set("")
             if then:
                 then()
         self._work("Saving...", self.recorder.stop, done)
@@ -261,6 +348,8 @@ class RecorderWindow(tk.Tk):
 
     def _save_settings(self, folder, every):
         self.cfg["Recorder"].update(folder=folder, picture_every_s=f"{every:g}", picture_size=self.size.get())
+        names = self.names_now()
+        self.cfg["Names"] = {k: names[k] for k in ("project", "device", "device_folder", "device_step")}
         try:
             with open(self.settings, "w", encoding="utf-8") as f:
                 self.cfg.write(f)
@@ -303,6 +392,8 @@ class RecorderWindow(tk.Tk):
                   state="disabled" if self.busy else "normal")
         for w in self.locked:
             ui.show(w, state="disabled" if active or self.busy else "normal")
+        ui.show(self.called, text=os.path.basename(active.folder) if active else
+                "<date>_<time> " + nm.title(self.name.get().strip(), self.names_now()))
         if self.busy:
             ui.show(self.clock, text=self.busy, fg=T["text_dim"])
         elif active:
