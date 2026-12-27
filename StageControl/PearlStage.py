@@ -1307,7 +1307,7 @@ class PearlStageGUI(tk.Tk):
         x, y = self._from_canvas(event.x, event.y)
         if self._clamp_plot(x, y) != (x, y):   # outside the travel
             return
-        doubt = self._doubt("X", "Y")
+        doubt = self._not_confirmed("X", "Y")
         if doubt and not messagebox.askyesno("Confirm move", "Move X and Y there?" + doubt):
             return
         if not self._xy_blocked():
@@ -1337,28 +1337,29 @@ class PearlStageGUI(tk.Tk):
                 return
             if value is None:
                 return self._set_status(f"{ax}: that position is not a number.")
-            target = value if xy else self._zr_clamp(ax, value)
             unit = self.unit.get() if xy else ZR_UNIT[ax]
-            note = "" if target == value else f" (its limit; you typed {value:g})"
-            if not messagebox.askyesno("Confirm move", f"Move {ax} to {target:g} {unit}{note}?{self._doubt(ax)}"):
+            if not xy and value != self._zr_clamp(ax, value):
+                lo, hi = self.cfg["zr"][ax]["limits"]
+                return self._set_status(f"{ax}: {value:g} is outside {lo:g} to {hi:g} {unit}, not moved.")
+            if not messagebox.askyesno("Confirm move", f"Move {ax} to {value:g} {unit}?{self._not_confirmed(ax)}"):
                 return
-            self._note(ax, "go to", f"{ax} go to {target:g} {unit} (typed)", target / self._u() if xy else target,
+            self._note(ax, "go to", f"{ax} go to {value:g} {unit} (typed)", value / self._u() if xy else value,
                        "mm" if xy else unit)
             if xy:
                 mm = self._sign(ax) * value / self._u()
                 self.goto_xy_mm(mm if ax == "X" else None, mm if ax == "Y" else None)
             elif self._zr_ok(ax):
-                self._zr_move_to(ax, target, "ABS")
+                self._zr_move_to(ax, value, "ABS")
         finally:
             self.focus_set()   # show the live position again
 
-    def _doubt(self, *axes) -> str:
+    def _not_confirmed(self, *axes) -> str:
         """Warning for a move to a position that is not confirmed."""
         bad = [ax for ax in axes if ax in ("X", "Y") and self.conn[ax] and not self._xy_known[ax]]
         return f"\n\nThe position of {' and '.join(bad)} is not confirmed: watch the stage." if bad else ""
 
     def _ask_go_to_zero(self):
-        if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?" + self._doubt("X", "Y")):
+        if not self._xy_blocked() and messagebox.askyesno("Confirm move", "Move X and Y to 0?" + self._not_confirmed("X", "Y")):
             self._note("X/Y", "go to", "X/Y go to 0 (button)", 0.0, "mm")
             self.go_to_zero()
 
