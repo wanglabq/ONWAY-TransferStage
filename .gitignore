@@ -1,6 +1,7 @@
 # Machine-specific settings and local environments
 StageControl/config.ini
 StageControl/xy_position.json*
+StageControl/xy_edges.json*
 StageControl/logs/
 Recorder/recorder.ini
 Recorder/rclone.exe
