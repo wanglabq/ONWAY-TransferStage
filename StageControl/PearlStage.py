@@ -90,12 +90,11 @@ XY_RESUME_TOLERANCE = 10_000
 # open-loop error of long moves. Touching an end shifts the coordinate.
 DEFAULT_LIMIT_MARGIN_MM = 0.3
 NO_GO = "NG to G:"            # ends the API's text when an SRC-101A does not start a move
-# Auto Zero drives from end to end once at each fast speed, on the mounted stage. The stroke is known, so the counts give the
-# distance per count of each level: on the bench the levels had other ratios than under the load of the stage, up to 15 %.
+# Auto Zero drives from end to end and back at each fast speed, on the mounted stage. The stroke is known, so the counts give the
+# distance per count of each level and direction: on the bench the levels had other ratios than under the load, up to 15 %.
 STROKE_MM = 17.5              # travel of the SGDC10-13 from end to end (SIGMA KOKI's manual)
 XY_EDGES_PATH = os.path.join(BASE_DIR, "xy_edges.json")
 EDGE_MIN_MM_S = 0.4           # Speed boxes from here on are measured; below, level 24 is used, whose scale is pulse_mm
-EDGE_SAME = 0.03              # the count varies by 2-4 % between runs: a scale so near to the one in use is no news
 # Distance per count against the bench table. Seen on Pearl: -2 % (level 47) to +4 % (level 43), and 2-4 % between runs.
 # Something that stops an axis early gives too few counts, that is more distance per count: so this side is the narrow one.
 EDGE_OFF_MIN, EDGE_OFF_MAX = -0.20, 0.10
@@ -266,20 +265,25 @@ def save_xy_position(path: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def edge_table(counts: dict, bench: dict, pulse_mm: float) -> dict:
-    """{level: counts from end to end} -> {level: {"scale", "speed"}} for the API, with level 24 as it is (pulse_mm per count).
-    ValueError if the counts cannot be right."""
-    levels = {MOVE_SPEED: {"scale": 1.0, "speed": bench[MOVE_SPEED]["speed"]}}
-    for level, n in counts.items():
-        if level in levels or level not in bench or not math.isfinite(n) or n <= 0:
-            raise ValueError(f"no usable count at level {level}")
-        off = STROKE_MM / n / (DEFAULT_PULSE_MM * bench[level]["scale"]) - 1
-        if not EDGE_OFF_MIN <= off <= EDGE_OFF_MAX:
-            raise ValueError(f"level {level} is {off:+.0%} off the bench table, was something in the way?")
-        scale = STROKE_MM / n / pulse_mm
-        levels[level] = {"scale": scale, "speed": bench[level]["speed"] / bench[level]["scale"] * scale}
-    if len(levels) < 2:
-        raise ValueError("no counts")
+def edge_table(forth: dict, back: dict, bench: dict, pulse_mm: float) -> dict:
+    """{level: counts from the - to the + end}, {level: counts the other way} -> {level: {"scale", "back", "speed"}} for the API,
+    with level 24 as it is (pulse_mm per count). ValueError if the counts cannot be right."""
+    levels = {MOVE_SPEED: bench[MOVE_SPEED]}
+    if not forth or set(forth) != set(back):
+        raise ValueError("no counts for both directions")
+    for key in forth:                          # text in the file and from the API
+        level = int(key)
+        if level in levels or level not in bench:
+            raise ValueError(f"level {level} was not measured on the bench")
+        entry = {}
+        for way, n in (("scale", forth[key]), ("back", back[key])):
+            if not math.isfinite(n) or n <= 0:
+                raise ValueError(f"no usable count at level {level}")
+            off = STROKE_MM / n / (DEFAULT_PULSE_MM * bench[level]["scale"]) - 1
+            if not EDGE_OFF_MIN <= off <= EDGE_OFF_MAX:
+                raise ValueError(f"level {level} is {off:+.0%} off the bench table, was something in the way?")
+            entry[way] = STROKE_MM / n / pulse_mm
+        levels[level] = {**entry, "speed": bench[level]["speed"] / bench[level]["scale"] * entry["scale"]}
     return levels
 
 
@@ -296,8 +300,10 @@ def load_xy_edges(path: str, bench, pulse_mm: dict):
         return {}, str(e) or type(e).__name__
     for ax, entry in entries.items():
         try:
-            levels = edge_table({int(l): n for l, n in entry["counts"].items()}, bench[ax.lower()], pulse_mm[ax])
-            edges[ax] = {"entry": {"date": str(entry["date"]), "counts": entry["counts"]}, "levels": levels}
+            if "forth" not in entry:
+                raise ValueError("measured in one direction only")      # by the first version
+            levels = edge_table(entry["forth"], entry["back"], bench[ax.lower()], pulse_mm[ax])
+            edges[ax] = {"entry": {k: entry[k] for k in ("date", "forth", "back", "extra")}, "levels": levels}
         except Exception as e:
             wrong.append(f"{ax}: {e or type(e).__name__}")
     return edges, "; ".join(wrong)
@@ -468,8 +474,10 @@ class PearlStageGUI(tk.Tk):
         self.speed_range = None
         self._applied = {}
         self.pulse_mm = self.cfg["pulse_mm"]        # {"X": mm per level-24 count, "Y": ...}
-        for ax in self.edges:
-            self.cfg[f"limits_{ax.lower()}"] = self._inside_edges(ax, self.cfg[f"limits_{ax.lower()}"])
+        for ax in self.edges:                       # the margin may have been made wider since
+            if self.cfg[f"limits_{ax.lower()}"]:
+                lo, hi = self.cfg[f"limits_{ax.lower()}"]
+                self.cfg[f"limits_{ax.lower()}"] = [max(lo, -self._edge_half(ax)), min(hi, self._edge_half(ax))]
         self.unit = tk.StringVar(value=self.cfg["units"] if self.cfg["units"] in UNITS else "mm")
         self.active = {
             "X": self.cfg["use_axes"] == 2 or self.cfg["single_axis"] == "X",
@@ -480,7 +488,6 @@ class PearlStageGUI(tk.Tk):
         self._auto_zeroing = threading.Event()
         self._zero = {"state": ""}               # Auto Zero for the strip: "", "running", "done" or "stopped". Replaced whole, never changed
         self._zero_step = ""                     # what it does right now
-        self._zero_part = {}                     # {axis: at which level}
         self._contact = False                  # positions are being read
         self.EXTENT = (-DEFAULT_PLOT_RANGE_MM, DEFAULT_PLOT_RANGE_MM) * 2
         self._status_msg = ""
@@ -596,8 +603,8 @@ class PearlStageGUI(tk.Tk):
                     spec[k]["levels"] = {str(l): e for l, e in self.levels[k].items()}
                 port = self.cfg[f"port_{k}"]
                 saved = self._xy_saved.get(ax)
-                if saved and saved.get("edges", "") != self._edges_date(ax) and abs(saved["pos"]) > 1000:
-                    saved = None               # counted with another scale: only near 0 it still holds
+                if saved and saved.get("edges", "") != self._edges_date(ax):
+                    saved = None               # counted with another scale
                 spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
                                      if saved and saved.get("port") == port else None)
                 spec[k]["resumeTolerance"] = XY_RESUME_TOLERANCE
@@ -678,7 +685,7 @@ class PearlStageGUI(tk.Tk):
             steps = {"speed": "setting speed", "origin": "returning to origin",
                      "minus end": "measuring the - end", "plus end": "moving to the + end",
                      "center": "moving to the middle", "zero": "setting 0"}
-            self._zero_step = f"{axis}{self._zero_part.get(axis, '')} {steps.get(msg['step'], msg['step'])}"
+            self._zero_step = f"{axis} {steps.get(msg['step'], msg['step'])}"
             self._set_status(f"Auto zero: {self._zero_step}...")
 
     # ---- X/Y position across restarts ----
@@ -1007,9 +1014,9 @@ class PearlStageGUI(tk.Tk):
         row.pack(fill="x", padx=8, pady=6)
         ui.label(row, "Global", "title", True).pack(side="left", padx=(0, 6))
         ui.button(row, "?", lambda: ui.popup(self, "Transfer Pearl Stage Control", (
-            "Auto Zero: drives X and Y together to both ends of their travel, once at each fast speed, and sets 0 in the middle. "
-            "Clear the stage first. From the known travel of 17.5 mm it learns the real distance at each speed. If that has changed, "
-            "it asks for a restart of this program. "
+            "Auto Zero: drives X and Y together from end to end and back at each fast speed, then once to the middle, and sets 0 "
+            "there. About 3 minutes. Clear the stage first. From the known travel of 17.5 mm it learns the real distance at each "
+            "speed and in each direction, and uses it at once. "
             "The strip below is orange while it runs, green when it has finished, and red if it was stopped.\n\n"
             "mm / \u00b5m: unit of the X and Y positions and steps.\n\n"
             "Hold to jog: on = holding an arrow, +, \u2212, Up or Down keeps moving until release; "
@@ -1083,7 +1090,7 @@ class PearlStageGUI(tk.Tk):
             "You can still move: hold an arrow, or steps up to 1 mm. There are no travel limits then, so watch the "
             "stage, and run Auto Zero when it is clear.\n\n"
             "Relative: the step of the - and + buttons and of the arrows. Click = one step, hold = move until release.\n\n"
-            f"Speed: X and Y share one speed. Type {lo:.2f} to {hi:.2f} mm/s and press Enter, or use the Speed boxes. "
+            "Speed: X and Y share one speed. Type it in mm/s and press Enter, or use the Speed boxes. "
             "The controllers have fixed speed levels, so each axis shows the real speed it runs at.\n\n"
             "Plot: double-click to go there.\n\n"
             "Mirror: reverses the axis in the position, the plot and the arrows."))
@@ -1739,7 +1746,11 @@ class PearlStageGUI(tk.Tk):
             got = self._applied.get(ax) or {}
             if self.entries[ax, "speed"] is not typing:
                 self._set_var(self.speed_var[ax], f"{got['mmPerSec']:.3f}" if got.get("mmPerSec") else "")
-        for v, b in self.speed_boxes.items():
+        for v, b in list(self.speed_boxes.items()):
+            if self.speed_range and not self.speed_range[0] <= v <= self.speed_range[1]:     # Auto Zero did not measure it
+                b.pack_forget()
+                del self.speed_boxes[v]
+                continue
             on = self.speed_mm is not None and abs(self.speed_mm - v) < 1e-6
             if (b.cget("bg") == ui.ACTIVE_BG) != on:
                 ui.paint(b, on)
@@ -1779,12 +1790,9 @@ class PearlStageGUI(tk.Tk):
         bad = [ax for ax in ("X", "Y") if self.conn[ax] and ax not in self.edges]
         return f"The edges of {' and '.join(bad)} are not measured" if bad else ""
 
-    def _inside_edges(self, ax, limits):
-        """Auto Zero's limits, but never nearer to the real ends than the margin. Its own count varies from run to run."""
-        if ax not in self.edges or not limits:
-            return limits
-        half = round((STROKE_MM / 2 - self.cfg["limit_margin_mm"]) / self.pulse_mm[ax])
-        return [max(limits[0], -half), min(limits[1], half)]
+    def _edge_half(self, ax, extra=0.0) -> int:
+        """The + limit in counts: the real end minus the margin. extra: the part of the counts made after the end was reached."""
+        return round((STROKE_MM / 2 * (1 - extra) - self.cfg["limit_margin_mm"]) / self.pulse_mm[ax])
 
     def _edge_levels(self, ax) -> list:
         """The levels Auto Zero measures: those nearest to the fast Speed boxes."""
@@ -1793,8 +1801,8 @@ class PearlStageGUI(tk.Tk):
                        for v in SPEED_BOXES if v >= EDGE_MIN_MM_S} - {MOVE_SPEED}, reverse=True)
 
     def auto_zero(self):
-        """Origin return, then both stroke ends, then 0 at the middle; limits = ends - margin. X and Y together, once at each fast
-        speed, which gives the distance per count of each. Without the bench table only at level 24, one axis after the other."""
+        """Origin return, then the stroke ends, then 0 at the middle; limits = ends - margin. X and Y together, forth and back at
+        each fast speed, which gives the distance per count. Without the bench table only at level 24, one axis after the other."""
         if self._xy_blocked():
             return
         if self._goto_thread and self._goto_thread.is_alive():
@@ -1804,8 +1812,8 @@ class PearlStageGUI(tk.Tk):
         if not axes:
             return
         edges = bool(self.levels)
-        what = ("X and Y will drive to both ends of their travel, both at the same time, once at each fast speed, and then set 0 in "
-                "the middle. About 3 minutes." if edges else
+        what = ("X and Y will drive from end to end of their travel and back, both at the same time, at each fast speed. Then they go "
+                "to the middle, once, and set 0 there. About 3 minutes. No restart is needed afterwards." if edges else
                 "Each XY axis will drive to its origin end, then to its + stroke end, then back "
                 "to the middle, and set 0 there. About 2 minutes per axis.")
         if not messagebox.askyesno("Auto Zero (X/Y)", what + " Z and R do not move.\n\n"
@@ -1822,54 +1830,45 @@ class PearlStageGUI(tk.Tk):
         self._goto_thread = threading.Thread(target=self._auto_zero_worker, args=(axes, self._goto_stop, edges), daemon=True)
         self._goto_thread.start()
 
-    def _zero_run(self, ax: str, minus_end, level: int) -> dict:
+    def _zero_run(self, ax: str, **how) -> dict:
         # The counter restarts on the way: a position saved before must not be
         # found again if the program dies meanwhile.
         with self._xy_lock:
             self._xy_zeroing.add(ax)
         self._forget_xy(ax)
         try:
-            return self.api.auto_zero(ax.lower(), minus_end_pulses=minus_end,
-                                      margin=round(self.cfg["limit_margin_mm"] / self.pulse_mm[ax]), level=level)
+            return self.api.auto_zero(ax.lower(), margin=round(self.cfg["limit_margin_mm"] / self.pulse_mm[ax]), **how)
         finally:
             with self._xy_lock:
                 self._xy_zeroing.discard(ax)
 
-    def _take_limits(self, ax: str, result: dict):
-        lo, hi = limits = self._inside_edges(ax, result["limits"])
-        if limits != result["limits"]:
-            self.api.configure(ax.lower(), limits)
+    def _take_limits(self, ax: str, lo: int, hi: int):
         self.cfg[f"limits_{ax.lower()}"] = [lo, hi]
         self._range_dirty = True
         save_config_value(CONFIG_PATH, "Motion", f"limits_{ax.lower()}", f"{lo},{hi}")
 
     def _auto_zero_axis(self, ax: str) -> str:
         key = f"minus_end_pulses_{ax.lower()}"
-        result = self._zero_run(ax, self.cfg.get(key), AUTO_ZERO_SPEED)
+        result = self._zero_run(ax, minus_end_pulses=self.cfg.get(key), level=AUTO_ZERO_SPEED)
         if self.cfg.get(key) is None:
             self.cfg[key] = result["minus"]
             save_config_value(CONFIG_PATH, "Motion", key, str(result["minus"]))
-        self._take_limits(ax, result)
+        self._take_limits(ax, *result["limits"])
         return f"{ax} span {result['span']:,d}"
 
-    def _measure_axis(self, ax: str, stop_event, errors: list) -> dict:
-        """{level: the controller's own count from end to end}. Leaves 0 in the middle."""
-        table, counts = self.levels[ax.lower()], {}
-        for level in self._edge_levels(ax):
-            if stop_event.is_set() or errors:
-                raise StageError("stopped")
-            self._zero_part[ax] = f" at level {level},"
-            counts[level] = round(self._zero_run(ax, None, level)["span"] / table[level]["scale"])
-            self.log(f"[EDGES] {ax} level {level}: {counts[level]:,d} counts over {STROKE_MM:g} mm")
-        return counts
-
     def _measure_axes(self, axes, stop_event) -> dict:
-        """{axis: its counts}. All axes at the same time, each has its own controller. If one fails, the others stop too."""
+        """{axis: its counts at each fast level, both ways}, with 0 set in the middle. All axes at the same time, each has its own
+        controller. If one fails, the others stop too."""
         got, errors = {}, []
 
         def measure(ax):
             try:
-                got[ax] = self._measure_axis(ax, stop_event, errors)
+                if stop_event.is_set() or errors:
+                    raise StageError("stopped")
+                counts = self._zero_run(ax, levels=self._edge_levels(ax))
+                if "forth" not in counts:
+                    raise StageError("the link program is older than this window and must be updated")
+                got[ax] = counts
             except Exception as e:
                 errors.append(e if isinstance(e, StageError) else StageError(repr(e)))
                 for other in () if stop_event.is_set() else axes:      # a Stop has reached them all
@@ -1885,37 +1884,38 @@ class PearlStageGUI(tk.Tk):
             t.join()
         if errors:
             raise errors[0]
-        for ax in axes:
-            half = round((STROKE_MM / 2 - self.cfg["limit_margin_mm"]) / self.pulse_mm[ax])
-            self.api.configure(ax.lower(), [-half, half])
-            self._take_limits(ax, {"limits": [-half, half]})
         return got
 
-    def _save_edges(self, measured: dict):
-        """-> (what to tell the person, "" or "restart" or "kept"). An axis whose counts cannot be right keeps the scale it has."""
-        entries, new, kept = {ax: e["entry"] for ax, e in self.edges.items()}, [], []
-        for ax, counts in measured.items():
+    def _use_edges(self, measured: dict):
+        """Limits and scale from the counts: into use at once, and saved -> (what to tell the person, does an old scale stay).
+        An axis whose counts cannot be right keeps the scale it has."""
+        kept = []
+        for ax, got in measured.items():
+            forth, back, extra = got["forth"], got["back"], max(0.0, got["extra"] / got["span"])
+            self.log(f"[EDGES] {ax} counts over {STROKE_MM:g} mm, forth / back: "
+                     + ", ".join(f"level {l}: {n:,d} / {back.get(l, 0):,d} ({back.get(l, 0) / n - 1:+.1%})" for l, n in forth.items() if n)
+                     + f". Counted on at an end: {extra * STROKE_MM:.3f} mm")
+            levels = None
             try:
-                levels = edge_table(counts, self.bench[ax.lower()], self.pulse_mm[ax])
+                levels = edge_table(forth, back, self.bench[ax.lower()], self.pulse_mm[ax])
             except ValueError as e:
                 kept.append(f"{ax} keeps its old scale: {e}.")
-                continue
-            used = self.levels[ax.lower()]
-            change = max(abs(levels[l]["scale"] / used[l]["scale"] - 1) for l in counts)
-            self.log(f"[EDGES] {ax} nm per count: " + ", ".join(f"level {l}: {self.pulse_mm[ax] * levels[l]['scale'] * 1e6:.2f}" for l in counts)
-                     + f", up to {change:.1%} from the scale in use")
-            if ax in self.edges and change <= EDGE_SAME:
-                continue
-            entries[ax] = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "counts": {str(l): n for l, n in counts.items()}}
-            new.append(ax)
-        if new:
-            try:
-                save_xy_position(XY_EDGES_PATH, entries)
-            except OSError as e:
-                return f"Auto zero done, but the new scale could not be saved: {e}", "kept"
-            # The API takes the scale only when it opens the ports.
-            kept.insert(0, f"Auto zero done, new scale for {' and '.join(new)}. RESTART THIS PROGRAM NOW to use it, before X or Y move.")
-        return " ".join(kept) or "Auto zero done: 0 is the middle, the scale is as before.", "restart" if new else "kept" if kept else ""
+            half = self._edge_half(ax, extra)
+            if not levels:                         # the 17.5 mm are in doubt: not beyond the ends it has reached
+                reached = got["span"] / 2 * (1 - extra) * self.levels[ax.lower()][got["level"]]["scale"]
+                half = min(half, round(reached - self.cfg["limit_margin_mm"] / self.pulse_mm[ax]))
+            self.api.configure(ax.lower(), [-half, half], levels)
+            self._take_limits(ax, -half, half)
+            if levels:
+                self.levels = {**self.levels, ax.lower(): levels}
+                self.edges = {**self.edges, ax: {"levels": levels, "entry": {
+                    "date": time.strftime("%Y-%m-%d %H:%M:%S"), "forth": forth, "back": back, "extra": got["extra"]}}}
+        self._init_speed_range()
+        try:
+            save_xy_position(XY_EDGES_PATH, {ax: e["entry"] for ax, e in self.edges.items()})
+        except OSError as e:
+            kept.append(f"The new scale is in use, but could not be saved ({e}): run Auto Zero again after a restart.")
+        return " ".join(["Auto zero done: 0 is the middle.", *kept]), bool(kept)
 
     def _auto_zero_worker(self, axes, stop_event, edges=False):
         done, end, result = [], "stopped", None
@@ -1924,8 +1924,8 @@ class PearlStageGUI(tk.Tk):
                 if stop_event.is_set():
                     raise StageError("stopped")
                 done.append(self._auto_zero_axis(ax))
-            if edges:                          # saved only after all of it: a Stop before leaves the old scale
-                result = self._save_edges(self._measure_axes(axes, stop_event))
+            if edges:                          # used only after all of it: a Stop before leaves the old scale
+                result = self._use_edges(self._measure_axes(axes, stop_event))
                 self._set_status(result[0])
                 self.log(f"[AUTO ZERO] {result[0]}")
             else:
@@ -1945,9 +1945,8 @@ class PearlStageGUI(tk.Tk):
                 for ax in axes:
                     self._apply_speed(ax)
             finally:
-                self._zero_part = {}
                 self._zero = {"state": end, "text": " and ".join(axes), "at": time.strftime("%H:%M"), "since": time.monotonic(),
-                              "edges": result[1] if result else ""}
+                              "kept": bool(result and result[1])}
                 self._auto_zeroing.clear()
 
     def _zero_state(self) -> str:
@@ -1963,10 +1962,8 @@ class PearlStageGUI(tk.Tk):
         if state == "running":
             m, s = divmod(int(time.monotonic() - zero["since"]), 60)
             look = f"AUTO ZERO IS RUNNING  ({m}:{s:02d})   {self._zero_step}   Keep the stage clear", ui.BUSY_BG, ui.UI_FG
-        elif state == "done" and zero["edges"]:
-            look = ((f"AUTO ZERO FINISHED at {zero['at']}, NEW SCALE   Restart this program now, before X or Y move", T["accent3"], "white")
-                    if zero["edges"] == "restart" else
-                    (f"AUTO ZERO FINISHED at {zero['at']}, BUT NO NEW SCALE   See the text at the bottom", T["accent2"], "white"))
+        elif state == "done" and zero["kept"]:
+            look = f"AUTO ZERO FINISHED at {zero['at']}, BUT WITH AN OLD SCALE   See the text at the bottom", T["accent2"], "white"
         elif state == "done":
             look = f"AUTO ZERO FINISHED at {zero['at']}   0 is in the middle of {zero['text']}", T["accent3"], "white"
         elif state == "stopped":
