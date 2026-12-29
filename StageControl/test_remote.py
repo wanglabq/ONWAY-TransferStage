@@ -404,6 +404,31 @@ class LongMoves(Window):
                 self.app._toggle_lock()
             self.assertGreaterEqual(self.app.stops, stops)
 
+    def test_heights_hold_if_z_is_away_during_a_lane(self):
+        """X was "a move under way": Remote Z/R went off, and all heights with it."""
+        before, away = self.status(), [time.monotonic() + 1.0, time.monotonic() + 4.5]
+
+        def without(real):
+            now = real()
+            return {**now, "z": {"error": "no answer"}, "r": {"error": "no answer"}} if away[0] < time.monotonic() < away[1] else now
+        self.fault("positions", without)
+        self.app._set_xy_speed(1.0)
+        self.assertEqual(self.go("xy", axis="X", position=7.0 if before["data"]["X_position"] < 0 else -7.0)[0], 200)
+        self.until(lambda: self.app._checking(), 10)
+        self.assertTrue(self.app._busy["X"])
+        self.until(lambda: not self.app._lost and time.monotonic() > away[1], 20)
+        after = self.status()
+        self.assertEqual((after["z_run"], after["remote_axes"], after["stops"]), (before["z_run"], before["remote_axes"], before["stops"]))
+        self.web("command/xy/halt", {})
+        self.still()
+
+    def test_what_may_go_on_is_counted(self):
+        """The other program goes on in a new move after a fault of the link, not if something holds the axis."""
+        n = self.status()["unheard"]
+        for again, more in ((True, 1), (False, 1), (None, 1)):
+            self.app._on_api_event({"event": "goHalted", "axis": "x", "reason": "Serial exchange timed out", "again": again})
+            self.assertEqual(self.status()["unheard"], n + more)
+
     def test_x_and_y_over_a_long_way(self):
         self.app._set_xy_speed(1.0)
         speed = min(a["mmPerSec"] for a in self.app._applied.values())
@@ -1336,9 +1361,12 @@ class LinkComesBack(LostLink):
         self.until(lambda: self.app._shown("Z") == 11.99)
 
     def test_ended(self):
-        before = self.status()
-        self.app.api._proc.kill()
-        after = self.comes_back()
+        before, asked, real = self.status(), [], ps.StageApi.open
+        with mock.patch.object(ps.StageApi, "open", lambda api, axes, **more: asked.append((axes, more)) or real(api, axes, **more)):
+            self.app.api._proc.kill()
+            after = self.comes_back()
+        (axes, more), = asked                                   # a lane may have been under way: X and Y stand before anything else is done
+        self.assertEqual([axes["x"]["stopFirst"], axes["y"]["stopFirst"], more["mcc4"]["stopFirst"]], [True] * 3)
         self.as_before(before, after)
         self.assertEqual(before["remote_axes"], ["X", "Y", "Z", "R"])
         self.assertEqual({a["level"] for a in self.app._applied.values()}, {next(iter(self.app._applied.values()))["level"]})

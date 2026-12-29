@@ -660,7 +660,7 @@ class PearlStageGUI(tk.Tk):
             return
         self.api = api
         try:
-            api.stop()                         # nobody has watched them meanwhile
+            api.stop()                         # once more: each was stopped when it was opened
             for ax in ZR_AXES:                 # a z/go may have left its own speed there
                 own = self._motion.get(ax) or {}
                 if self.conn[ax] and own.get("speed") and own.get("accel"):
@@ -692,7 +692,7 @@ class PearlStageGUI(tk.Tk):
                 spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
                                      if saved and saved.get("port") == port else None)
                 spec[k]["resumeTolerance"] = XY_RESUME_TOLERANCE
-                spec[k]["mayHaveMoved"] = bool(old)          # it may have been on its way; its own counter went on
+                spec[k]["mayHaveMoved"] = spec[k]["stopFirst"] = bool(old)        # it may still be on its way: stopped before Z/R is opened, which can take 20 s
                 last = self._xy_last.get(ax)
                 spec[k]["allowUnconfirmed"] = True
                 spec[k]["lastPosition"] = last["pos"] if last and last["port"] == port else None
@@ -709,7 +709,7 @@ class PearlStageGUI(tk.Tk):
                     z = self.cfg["zr"][ax]
                     axes[ax.lower()] = {"index": z["index"], "pulsesPerUnit": ZR_PULSES_PER_UNIT,
                                         "limits": [round(v * ZR_PULSES_PER_UNIT) for v in z["limits"]]}
-                mcc4 = {"axes": axes}
+                mcc4 = {"axes": axes, "stopFirst": bool(old)}
                 if self.cfg["zr_port"].upper() == "SIM":
                     mcc4["simulate"] = {"axes": {str(self.cfg["zr"][ax]["index"]): {"speed": self.cfg["zr"][ax]["speed"]}
                                                  for ax in ZR_AXES}}
@@ -761,7 +761,7 @@ class PearlStageGUI(tk.Tk):
         elif ev == "stalled":
             self.log(f"[API] the link program stood still for {msg['ms'] / 1000:.1f} s: this PC is too busy")
         elif ev == "goHalted":
-            self._unheard += str(msg.get("reason")).startswith("nobody")
+            self._unheard += bool(msg.get("again"))
             self._set_status(f"{axis} was halted: {msg.get('reason')}.")
             self.log(f"[REMOTE] {axis} was halted on its way: {msg.get('reason')}")
         elif ev == "reconnected":
@@ -1589,7 +1589,7 @@ class PearlStageGUI(tk.Tk):
 
     def _watch_link(self, t, gen, good):
         """After every read, before it is published. good: the axes that could be read, asked for at t; gen: _stop_gen then.
-        After a lost link Remote Z/R stays on only if Z and R read the same as before, nothing moved and nobody pressed Stop."""
+        After a lost link Remote Z/R stays on only if Z and R read the same as before, neither was moving and nobody pressed Stop."""
         at = {ax: good[ax]["position"] for ax in ZR_AXES if ax in good}
         whole, before = all(ax in at or not self.conn[ax] for ax in ZR_AXES), self._checking()
         with self._read_lock:
@@ -1602,7 +1602,8 @@ class PearlStageGUI(tk.Tk):
                 elif time.monotonic() - lost["since"] > ZR_LOST_S:
                     lost["gone"] = True
             if lost is None:
-                self._zr_good = dict(t=t, gen=gen, at=at, busy=any(st.get("busy") for st in good.values()))
+                # Only Z and R: X and Y may be on a long way, and that says nothing about the heights.
+                self._zr_good = dict(t=t, gen=gen, at=at, busy=any(good[ax].get("busy") for ax in at))
         if lost is None or not lost["gone"]:
             return
         if not before and self._checking():
@@ -1624,7 +1625,7 @@ class PearlStageGUI(tk.Tk):
         before = self._zr_good
         if before is None or not any(before["at"].values()):
             return "and a restart could not be told from it (Z and R were 0)"
-        if before["busy"] or any(told >= before["t"] for told in self.api.told.values()):
+        if before["busy"] or any(self.api.told[ax.lower()] >= before["t"] for ax in ZR_AXES):
             return "with a move under way"
         if self._stop_gen != before["gen"]:
             return "and Stop, Lock or a release came meanwhile"
