@@ -518,6 +518,7 @@ class StopsAndFaults(Window):
         self.app.api.move_to("r", 0.0)
         self.until(lambda: (self.app._shown("Z"), self.app._shown("R")) == (1.0, 0.0))
         self.still()
+        self.until(lambda: self.app.pos_var["Z"].get() == "+1.0000")         # the window is painted a little later
         self.until(lambda: time.time() - float(self.app._z_run) > 1)         # Remote Z/R stays off right after a restart
         self.remote(True)
         self.remote(True, "Z/R")

@@ -216,5 +216,6 @@ class StageApi:
             self._helper = None
         try:
             self._proc.wait(5)
-        except subprocess.TimeoutExpired:
+            self._proc.stdin.close()
+        except (subprocess.TimeoutExpired, OSError):
             pass
