@@ -158,10 +158,14 @@ class AutoZeroStrip(Window):
         self.assertEqual(self.state, "stopped")
         self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.T["accent2"], "Auto Zero"))
 
+        for limit, wide in (("EDGE_OFF_MIN", -9), ("EDGE_OFF_MAX", 9)):      # the simulated travel does not fit the bench table, and an old scale would stay
+            patch = mock.patch.object(ps, limit, wide)
+            patch.start()
+            self.addCleanup(patch.stop)
         app.auto_zero()                                        # to the end
         seen = set()
         self.until(lambda: seen.add(self.strip()[0].split("   ")[1][0]) or not app._auto_zeroing.is_set())
-        self.assertLessEqual({"X", "Y"}, seen)
+        self.assertTrue({"X", "Y"} & seen, seen)               # both run at once, and it names the one that spoke last
         self.until(lambda: all(app._xy_known.values()))
         text, colour = self.strip()
         self.assertIn("FINISHED at", text)
@@ -444,6 +448,61 @@ class LongMoves(Window):
             self.assertEqual((self.status()["z_go"], self.status()["xy_go"]), (None, False))
         finally:
             self.app._can_go = True
+
+
+class SlowLevels(unittest.TestCase):
+    """What Auto Zero has measured, and the slow levels it cannot measure."""
+
+    def setUp(self):
+        self.bench = ps.load_speed_calibration(os.path.join(ps.BASE_DIR, ps.SPEED_CAL_FILE))
+        self.pulse = {"X": 9.0355e-6, "Y": 8.9031e-6}
+        self.counts = {ax: {str(l): round(ps.STROKE_MM / (1.02 * self.bench[ax.lower()][l]["scale"] * self.pulse[ax])) for l in (43, 46, 47)} for ax in "XY"}
+
+    def test_they_stay_after_auto_zero(self):
+        table = ps.edge_table(self.counts["X"], self.counts["X"], self.bench["x"], self.pulse["X"])
+        self.assertEqual(sorted(table), [*range(10, 20), 24, 43, 46, 47])
+        self.assertAlmostEqual(table[10]["speed"] * self.pulse["X"], 0.140, 3)
+
+    def test_the_file_of_the_first_version_still_counts(self):
+        """It measured one direction. Pearl has such a file: with the new version X and Y must not lose their place before somebody presses Auto Zero."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "xy_edges.json")
+            with open(path, "w") as f:
+                json.dump({ax: {"date": "2026-12-26 22:10:00", "counts": self.counts[ax]} for ax in "XY"}, f)
+            edges, wrong = ps.load_xy_edges(path, self.bench, self.pulse)
+        self.assertEqual(wrong, "")
+        for ax in "XY":
+            self.assertEqual(edges[ax]["entry"]["date"], "2026-12-26 22:10:00")
+            for level, n in self.counts[ax].items():
+                got = edges[ax]["levels"][int(level)]
+                self.assertEqual(got["scale"], got["back"])
+                self.assertAlmostEqual(got["scale"], ps.STROKE_MM / n / self.pulse[ax])          # as the first version had it
+
+
+class FirstStart(Window):
+    """The new version starts with the files that the old one has left on Pearl."""
+
+    @classmethod
+    def setUpClass(cls):
+        bench = ps.load_speed_calibration(os.path.join(ps.BASE_DIR, ps.SPEED_CAL_FILE))
+        cls.files = {"xy_edges.json": {ax: {"date": "D", "counts": {str(l): round(ps.STROKE_MM / (bench[ax.lower()][l]["scale"] * 1e-5)) for l in (43, 46, 47)}} for ax in "XY"},
+                     "xy_position.json": {ax: {"port": "SIM", "edges": "D", "raw": 0, "pos": 123456.0, "level": 24} for ax in "XY"}}
+        super().setUpClass()
+
+    def test_x_and_y_keep_their_place_and_go_slower_if_asked(self):
+        s = self.status()
+        self.assertEqual(s["unknown"], [])
+        self.assertAlmostEqual(s["data"]["X_position"], 1.23456)
+        self.assertEqual(s["auto_zero"], "ok")
+        self.assertAlmostEqual(s["xy_speed"]["range"][0], 0.96 * 0.1553, 3)        # level 10; on Pearl, with 9.04 nm per count, 0.135
+        self.remote(True)
+        for asked, level in ((0.15, 10), (0.25, 24), (0.5, 43)):
+            self.assertEqual(self.web("command/xy/speed", {"speed": asked})[0], 200)
+            now = self.status()["xy_speed"]
+            self.assertEqual((now["set"], now["level"]["X"]), (asked, level))
+            self.assertAlmostEqual(now["real"]["X"], self.app.bench["x"][level]["speed"] * 1e-5, 3)
+            self.assertEqual(now["not_measured"], ["X", "Y"] if level < 24 else [])
+        self.assertEqual(self.web("command/xy/speed", {"speed": 0.1})[0], 409)
 
 
 class StopsAndFaults(Window):
@@ -1177,7 +1236,7 @@ class LostLink(Window):
     def off(self, meanwhile, why):
         before, seen = self.lose(meanwhile)
         after = self.status()
-        self.assertNotIn("Z", after["remote_axes"])
+        self.assertNotIn("Z", after["remote_axes"], (after["data"], [e["text"] for e in self.app._inputs][-8:]))
         self.assertNotEqual(after["z_run"], before["z_run"])
         self.assertFalse(self.app.remote["Z/R"].get())
         self.assertFalse([s for s in seen if s["ok"] and "Z" in s["remote_axes"]])
@@ -1187,7 +1246,8 @@ class LostLink(Window):
         def counters(z):
             with open(os.path.join(self.faults.name, "counters"), "w") as f:
                 json.dump([-29.9, z, 0.0, 0.0], f)
-        self.off(lambda: counters(12.0002), "Z reads +12.0002 now instead of +12.0000")
+        counters(12.0002)                                      # the helper reads this only when it starts, so it cannot come too late
+        self.off(None, "Z reads +12.0002 now instead of +12.0000")
 
     def test_off_when_the_counters_start_again(self):
         def restart():

@@ -310,8 +310,10 @@ def save_xy_position(path: str, data: dict) -> None:
 
 def edge_table(forth: dict, back: dict, bench: dict, pulse_mm: float) -> dict:
     """{level: counts from the - to the + end}, {level: counts the other way} -> {level: {"scale", "back", "speed"}} for the API,
-    with level 24 as it is (pulse_mm per count). ValueError if the counts cannot be right."""
-    levels = {MOVE_SPEED: bench[MOVE_SPEED]}
+    with level 24 as it is (pulse_mm per count) and the slower ones as on the bench. ValueError if the counts cannot be right."""
+    # The slower ones, 0.14 mm/s and up, are for the last few um. Auto Zero cannot measure most of them (no end is felt below level 16).
+    # Their distance per count may be 15 % off, that is 1 um of 7: for steps that are measured in the picture anyway.
+    levels = {level: entry for level, entry in bench.items() if level <= MOVE_SPEED}
     if not forth or set(forth) != set(back):
         raise ValueError("no counts for both directions")
     for key in forth:                          # text in the file and from the API
@@ -343,10 +345,10 @@ def load_xy_edges(path: str, bench, pulse_mm: dict):
         return {}, str(e) or type(e).__name__
     for ax, entry in entries.items():
         try:
-            if "forth" not in entry:
-                raise ValueError("measured in one direction only")      # by the first version
-            levels = edge_table(entry["forth"], entry["back"], bench[ax.lower()], pulse_mm[ax])
-            edges[ax] = {"entry": {k: entry[k] for k in ("date", "forth", "back", "extra")}, "levels": levels}
+            # The first version measured one direction. It counts for both, as then: X and Y keep place and scale until somebody presses Auto Zero.
+            forth, back = (entry.get(way, entry.get("counts")) for way in ("forth", "back"))
+            levels = edge_table(forth, back, bench[ax.lower()], pulse_mm[ax])
+            edges[ax] = {"entry": {**entry, "date": str(entry["date"])}, "levels": levels}
         except Exception as e:
             wrong.append(f"{ax}: {e or type(e).__name__}")
     return edges, "; ".join(wrong)
@@ -1663,8 +1665,14 @@ class PearlStageGUI(tk.Tk):
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
                     z_go=Z_GO_FASTEST if self._can_go and self.conn["Z"] else None, xy_go=self._can_go, unheard=self._unheard,
-                    xy_speed=dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range) if self.speed_range else None,
+                    xy_speed=self._speed_status() if self.speed_range else None,
                     data=data, limits=limits, unknown=[ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]])
+
+    def _speed_status(self) -> dict:
+        """set: as asked. real: what each axis runs at, by its level; not_measured: those whose level Auto Zero has not measured."""
+        real = {ax: a for ax, a in self._applied.items() if a and a.get("mmPerSec")}
+        return dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range, real={ax: round(a["mmPerSec"], 4) for ax, a in real.items()},
+                    level={ax: a["level"] for ax, a in real.items()}, not_measured=[ax for ax, a in real.items() if a["level"] < MOVE_SPEED or ax not in self.edges])
 
     def _remote_command(self, command: str, body: dict):
         """Called by the API's threads -> (http code, answer)."""
