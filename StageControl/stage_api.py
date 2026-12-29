@@ -131,6 +131,17 @@ class StageApi:
     def hold(self, axis: str, direction: int, pulses: int):
         return self.call("hold", axis=axis, direction=direction, pulses=pulses)
 
+    def go(self, axis: str, mm: float, alive_s: float, mm_per_sec: float = None):
+        """One move that goes on only while alive() comes at least every alive_s. mm_per_sec: Z or R, for this move only."""
+        return self.call("go", axis=axis, mm=mm, aliveMs=round(alive_s * 1000), mmPerSec=mm_per_sec)
+
+    def alive(self, axes: list) -> dict:
+        return self.call("alive", timeout=2, axes=axes)
+
+    def halt(self, axes: list):
+        """Ends a go() at once. No Stop: nothing else is cancelled."""
+        return self.call("halt", timeout=3, axes=axes)
+
     def stop(self, axis: str = None):
         return self.call("stop", timeout=3, **({"axis": axis} if axis else {}))
 

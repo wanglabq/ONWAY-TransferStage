@@ -25,6 +25,10 @@ of the Transfer Star API. It works only while "Remote X/Y" or "Remote Z/R" is on
 both are off at every start, and Lock and every Stop button switch them off again.
 A Stop sent by a program leaves them on; it counts up "stops" in /api/v1/status.
 xy/speed {"speed": mm/s} sets the speed of X and Y, as the Speed boxes do.
+z/go {"position": mm, "speed": mm/s, "alive_s": 1.0} is one move of Z without a pause, xy/go {"axis", "position",
+"alive_s"} one of X or Y, over the whole travel if asked. It goes on only while z/alive or xy/alive {} comes at least
+every alive_s: a program that hangs must not leave the stamp coming down. z/halt, xy/halt {} end it at once; that is
+no Stop. The person's Z speed is back after each one, however it ended.
 
 The window follows the Transfer Star control panel (ui_theme.py).
 
@@ -101,6 +105,11 @@ EDGE_OFF_MIN, EDGE_OFF_MAX = -0.20, 0.10
 # One step of another program, at most: mm, R in degrees. Z goes down (-) in smaller steps than up.
 REMOTE_MAX_STEP = {"X": 3.0, "Y": 3.0, "Z": 0.05, "R": 2.0}
 REMOTE_MAX_DOWN_MM = 0.01
+# The fastest z/go. The window itself has no limit; by hand Z ran 7.7 mm up at 1.0 mm/s without trouble (recording of
+# 26 Dec 2026). Down it is slower: let go at 1.0 mm/s Z came to rest 0.4 to 0.8 mm later, at 0.2 mm/s 0.04 to 0.06 mm.
+Z_GO_FASTEST = {"up": 1.0, "down": 0.2}
+Z_GO_SLOWEST = 0.0005
+GO_ALIVE_S = (0.3, 5.0)
 REMOTE_ZR_GAP_S = 0.4         # the MCC-4 stopped answering after many moves in a short time
 REMOTE_READ_S = 1.0           # no news from the controllers for longer: a remote step waits for the next reading
 REMOTE_WAIT_S = 3.0           # a request the window could not take by then is dropped
@@ -436,7 +445,7 @@ class MovesNotedApi(StageApi):
     NOT_SENT = ("MCC-4 helper is not running", "Cancelled by stop")
 
     def call(self, cmd, timeout=5.0, **args):
-        if cmd not in ("moveTo", "moveBy", "hold"):
+        if cmd not in ("moveTo", "moveBy", "hold", "go"):
             return super().call(cmd, timeout, **args)
         before, self.told[args["axis"]] = self.told[args["axis"]], math.inf
         sent = True
@@ -497,6 +506,8 @@ class PearlStageGUI(tk.Tk):
         self.stops = 0                           # every Stop, for other programs
         self._stop_gen = 0                       # Stops and releases; a remote step asked for before one is refused
         self._step_lock = threading.Lock()       # held while a remote step is sent. The window never waits for it
+        self._halts = {"z": 0, "xy": 0}          # a go asked for before a halt is refused
+        self._can_go, self._go_speed = False, 0.0
         self._inputs, self._input_n = deque(maxlen=1000), 0
         self._input_lock = threading.Lock()
         self._pos_pulse = {"X": 0, "Y": 0, "Z": 0, "R": 0}
@@ -611,8 +622,8 @@ class PearlStageGUI(tk.Tk):
                 last = self._xy_last.get(ax)
                 spec[k]["allowUnconfirmed"] = True
                 spec[k]["lastPosition"] = last["pos"] if last and last["port"] == port else None
-                if port.upper() == "SIM":
-                    spec[k]["simulate"] = {"busyPolls": 3}
+                if port.upper() in ("SIM", "SIM TIMED"):      # timed: a move takes as long as on the stage
+                    spec[k]["simulate"] = {"timed": 1} if "TIMED" in port.upper() else {"busyPolls": 3}
                 else:
                     spec[k]["port"] = port
             mcc4 = None
@@ -634,6 +645,7 @@ class PearlStageGUI(tk.Tk):
             self._set_status(f"Stage API not available: {e}")
             return None
         problems = []
+        self._can_go = bool(opened.get("go"))
         for ax in ("X", "Y", "Z", "R"):
             info = opened.get(ax.lower())
             if info:
@@ -669,6 +681,9 @@ class PearlStageGUI(tk.Tk):
             self.log(f"[API] {axis} lost contact: {msg.get('reason')}")
         elif ev == "stalled":
             self.log(f"[API] the link program stood still for {msg['ms'] / 1000:.1f} s: this PC is too busy")
+        elif ev == "goHalted":
+            self._set_status(f"{axis} was halted: {msg.get('reason')}.")
+            self.log(f"[REMOTE] {axis} was halted on its way: {msg.get('reason')}")
         elif ev == "reconnected":
             if axis in ("X", "Y"):
                 self._resend_speed.add(axis)
@@ -1447,7 +1462,8 @@ class PearlStageGUI(tk.Tk):
         self.log("[STOP] X/Y")
 
     # ---- steps asked for by another program (/api/v1/command) ----
-    def _on_remote(self, pair):
+    def _on_remote(self, pair, halt=True):
+        """halt=False: a Stop follows right away, and nothing may hold it up."""
         with self._input_lock:
             on = bool(self.remote[pair].get())
             if on and pair == "Z/R" and self._z_run != self._run and time.time() - float(self._z_run) < 1:
@@ -1455,6 +1471,8 @@ class PearlStageGUI(tk.Tk):
             self._remote_on[pair] = on
         if not on:
             self.remote[pair].set(False)
+            if halt and self._can_go:                    # a long way must not go on with Remote off
+                threading.Thread(target=self._remote_watch, args=("z" if pair == "Z/R" else "xy", "halt"), daemon=True).start()
         self._note(pair, "setting", f"Remote {pair} {'on' if on else 'off'}")
         self.log(f"[REMOTE] {pair} {'on: another program may step them' if on else 'off'}")
 
@@ -1462,7 +1480,7 @@ class PearlStageGUI(tk.Tk):
         for pair, on in self._remote_on.items():
             if on:
                 self.remote[pair].set(False)
-                self._on_remote(pair)
+                self._on_remote(pair, halt=False)
 
     def _count_stop(self, release=False):
         """Before every Stop or release: remote steps asked for until now are refused."""
@@ -1564,6 +1582,7 @@ class PearlStageGUI(tk.Tk):
                     timestamp=time.time(), read_at=read_at, auto_zero=self._zero_state(), run=self._run, z_run=self._z_run, stops=self.stops,
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
+                    z_go=Z_GO_FASTEST if self._can_go and self.conn["Z"] else None, xy_go=self._can_go,
                     xy_speed=dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range) if self.speed_range else None,
                     data=data, limits=limits, unknown=[ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]])
 
@@ -1581,10 +1600,13 @@ class PearlStageGUI(tk.Tk):
             else:
                 error = "a step is still being sent, it may move before it is stopped"
             return (502 if error else 200), dict(ok=not error, accepted=not error, command=command, error=error)
-        if command not in ("axis/rel", "axis/abs", "xy/speed"):
+        if command in ("z/alive", "xy/alive", "z/halt", "xy/halt"):              # at once too: they do not wait for the window
+            error = self._remote_watch(*command.split("/"))
+            return (502 if error else 200), dict(ok=not error, accepted=not error, command=command, error=error)
+        if command not in ("axis/rel", "axis/abs", "xy/speed", "z/go", "xy/go"):
             return 404, dict(ok=False, accepted=False, command=command, error="unknown command")
         # taken: by the window to make the step, or by this thread to drop it, whoever comes first
-        ask = dict(command=command, body=body, gen=self._stop_gen, done=threading.Event(), taken=threading.Lock(), reply=None)
+        ask = dict(command=command, body=body, gen=self._stop_gen, halts=dict(self._halts), done=threading.Event(), taken=threading.Lock(), reply=None)
         self._remote_asked.put(ask)
         if not ask["done"].wait(REMOTE_WAIT_S):
             what, then = ("speed", "change") if command == "xy/speed" else ("step", "move")
@@ -1607,7 +1629,8 @@ class PearlStageGUI(tk.Tk):
                 if ask["taken"].acquire(blocking=False):
                     try:
                         ask["reply"] = (self._remote_speed(ask["body"]) if ask["command"] == "xy/speed"
-                                        else self._remote_step(ask["command"], ask["body"], ask["gen"]))
+                                        else self._remote_go(ask["command"][:-3], ask["body"], ask["gen"], ask["halts"])
+                                        if ask["command"].endswith("/go") else self._remote_step(ask["command"], ask["body"], ask["gen"]))
                     except Exception as e:
                         ask["reply"] = str(e) or type(e).__name__
                     ask["done"].set()
@@ -1624,12 +1647,72 @@ class PearlStageGUI(tk.Tk):
             return "axis must be X, Y, Z or R"
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             return f"{key} must be a number, in {unit}"
+        why, here = self._remote_may(ax, gen)
+        if why:
+            return why
+        step = value if key == "delta" else value - here
+        most = REMOTE_MAX_DOWN_MM if ax == "Z" and step < 0 else REMOTE_MAX_STEP[ax]
+        if abs(step) > most + 1e-9:
+            return f"one step of {ax}{' down' if ax == 'Z' and step < 0 else ''} is at most {most:g} {unit}"
+        text = self._xy_text(step) if ax not in ZR_AXES else f"{step:+.4f} {ZR_UNIT[ax]}"
+        return self._remote_send(ax, here, step, gen, lambda: self._note(ax, "step", f"{ax} step {text} (remote)", step, ZR_UNIT.get(ax, "mm")),
+                                 lambda mm: self.api.move_to(ax.lower(), mm) if ax in ZR_AXES else self.api.move_by(ax.lower(), mm))
+
+    def _remote_go(self, pair, body, gen, halts) -> str:
+        """Start one long move of Z, X or Y, see the top of this file. Returns why not, or ''."""
+        ax, to, speed, alive = "Z" if pair == "z" else body.get("axis"), body.get("position"), body.get("speed"), body.get("alive_s", 1.0)
+        if ax not in ("X", "Y", "Z"):
+            return "axis must be X or Y"
+        for name, value in (("position", to), ("alive_s", alive), *([("speed", speed)] if ax == "Z" else [])):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                return f"{name} must be a number"
+        if not GO_ALIVE_S[0] <= alive <= GO_ALIVE_S[1]:
+            return f"alive_s must be {GO_ALIVE_S[0]:g} to {GO_ALIVE_S[1]:g}"
+        if not self._can_go:
+            return "the link program (onway-3-axis-long-range) is too old for this"
+        why, here = self._remote_may(ax, gen)
+        if why:
+            return why
+        if self._halts[pair] != halts[pair]:
+            return "halted before it began"
+        way = to - here
+        if ax == "Z":
+            most = Z_GO_FASTEST["up" if way > 0 else "down"]
+            if not Z_GO_SLOWEST <= speed <= most:
+                return f"Z {'up' if way > 0 else 'down'} goes at {Z_GO_SLOWEST:g} to {most:g} mm/s"
+            self._go_speed = speed
+        error = self._remote_send(ax, here, way, gen, lambda: self._note(ax, "go to", f"{ax} go to {to:+.4f} mm" + (f" at {speed:g} mm/s" if ax == "Z" else "") + " (remote)", to, "mm"),
+                                  lambda _: self.api.go(ax.lower(), to if ax == "Z" else round(self._sign(ax) * to / self.pulse_mm[ax]) * self.pulse_mm[ax],
+                                                        alive, speed if ax == "Z" else None))
+        if self._halts[pair] != halts[pair]:     # it may have come before the move: once more
+            return self._remote_watch(pair, "halt") or error or "halted before it began"
+        return error
+
+    def _remote_watch(self, pair, what) -> str:
+        """alive or halt for z or xy, from any thread, past the window. Returns what went wrong, or ''."""
+        if what == "halt":
+            with self._input_lock:
+                self._halts[pair] += 1
+        axes = [ax.lower() for ax in pair.upper() if self.conn[ax]]
+        if not self.api or not self._can_go or not axes:
+            return "nothing can be on its way"
+        try:
+            self.api.alive(axes) if what == "alive" else self.api.halt(axes)
+            return ""
+        except StageError as e:
+            return str(e)
+
+    def _remote_may(self, ax, gen) -> tuple:
+        """-> (why another program may not move this axis now, or '', where it is as shown). gen: _stop_gen when it was asked for."""
+        with self._read_lock:
+            here, unread, moving = self._shown(ax), self._unread(), [a for a in REMOTE_MAX_STEP if self._moving(a)]
+        return self._remote_why(ax, gen, here, unread, moving), here
+
+    def _remote_why(self, ax, gen, here, unread, moving) -> str:
         if ax not in self._remote_axes():
             return f"Remote {'Z/R' if ax in ZR_AXES else 'X/Y'} is off in the stage window"
         if self._is_locked() or self._auto_zeroing.is_set():
             return "the stage is locked or Auto Zero is running"
-        with self._read_lock:
-            here, unread, moving = self._shown(ax), self._unread(), [a for a in REMOTE_MAX_STEP if self._moving(a)]
         if self._stop_gen != gen:              # first: right after a Stop, X and Y cannot be read for a moment
             return "stopped before the step was made"
         if unread:
@@ -1642,32 +1725,32 @@ class PearlStageGUI(tk.Tk):
             return f"the position of {ax} is not confirmed: run Auto Zero"
         if moving:
             return f"{' and '.join(moving)} still moving"
-        step = value if key == "delta" else value - here
+        if ax in ZR_AXES and (time.monotonic() - self._remote_zr_t < REMOTE_ZR_GAP_S or ax in self._zr_wait):
+            return "too soon after the last step of Z or R"
+        return ""
+
+    def _remote_send(self, ax, here, step, gen, note, send) -> str:
+        """Send a move over `step` as shown, from `here`. send(mm): the place for Z and R, the way for X and Y, in whole pulses."""
+        unit = "deg" if ax == "R" else "mm"
         size = 1 / ZR_PULSES_PER_UNIT if ax in ZR_AXES else self.pulse_mm[ax]
         if not round(step / size):
             return "the step is 0"
-        most = REMOTE_MAX_DOWN_MM if ax == "Z" and step < 0 else REMOTE_MAX_STEP[ax]
-        if abs(step) > most + 1e-9:
-            return f"one step of {ax}{' down' if ax == 'Z' and step < 0 else ''} is at most {most:g} {unit}"
         lo, hi = self._remote_status()["limits"][ax]
         if not lo <= here + step <= hi:
             return f"outside the travel limits of {ax} ({lo:g} to {hi:g} {unit})"
-        if ax in ZR_AXES and (time.monotonic() - self._remote_zr_t < REMOTE_ZR_GAP_S or ax in self._zr_wait):
-            return "too soon after the last step of Z or R"
-        text = self._xy_text(step) if ax not in ZR_AXES else f"{step:+.4f} {ZR_UNIT[ax]}"
         if not self._step_lock.acquire(blocking=False):              # a Stop is being sent
             return "stopped before the step was made"
         try:
             if self._stop_gen != gen:
                 return "stopped before the step was made"
-            self._note(ax, "step", f"{ax} step {text} (remote)", step, ZR_UNIT.get(ax, "mm"))
+            note()
             error = ""
             try:
                 if ax in ZR_AXES:
                     self._remote_zr_t = time.monotonic()
-                    self.api.move_to(ax.lower(), round((here + step) * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
+                    send(round((here + step) * ZR_PULSES_PER_UNIT) / ZR_PULSES_PER_UNIT)
                 else:
-                    self.api.move_by(ax.lower(), round(step * self._sign(ax) / size) * size)
+                    send(round(step * self._sign(ax) / size) * size)
             except StageError as e:
                 self._report(f"Remote step {ax}", e)
                 error = str(e)                       # as it came: auto-transfer knows an axis at its end by "NG to G:"
@@ -2184,6 +2267,11 @@ class PearlStageGUI(tk.Tk):
                 self._answer(200, data)
 
             def do_POST(self):
+                try:                           # read it also for a refusal: Windows drops the answer if something is left unread
+                    size = int(self.headers.get("Content-Length") or 0)
+                    text = self.rfile.read(size) if 0 <= size <= 4096 else None
+                except ValueError:
+                    text = None
                 # The header keeps web pages out: a browser may not send it to another site unasked.
                 if self.client_address[0] != "127.0.0.1" or self.headers.get("X-Universal-Control") != "1" or self.headers.get("Origin"):
                     return self.send_error(403)
@@ -2191,10 +2279,9 @@ class PearlStageGUI(tk.Tk):
                 if not self.path.startswith(prefix):
                     return self.send_error(404)
                 try:
-                    size = int(self.headers.get("Content-Length") or 0)
-                    if not 0 <= size <= 4096:
+                    if text is None:
                         raise ValueError
-                    asked = json.loads(self.rfile.read(size) or b"{}")
+                    asked = json.loads(text or b"{}")
                     if not isinstance(asked, dict):
                         raise ValueError
                 except ValueError:
@@ -2317,7 +2404,7 @@ class PearlStageGUI(tk.Tk):
         other: what the other of the two reads now, or None. The controller has answered for R with the place of Z
         (25 Dec 2026), so that has to last ZR_LOST_S before it counts, and is noticed also when the two are close."""
         old, moving, pulse = self._zr_pos(ax), self._moving(ax), 1.01 / ZR_PULSES_PER_UNIT
-        speed = max((self._motion.get(ax) or {}).get("speed") or self.cfg["zr"][ax]["speed"], self._jog_speed if ax == "Z" else 0)
+        speed = max((self._motion.get(ax) or {}).get("speed") or self.cfg["zr"][ax]["speed"], max(self._jog_speed, self._go_speed) if ax == "Z" else 0)
         reach = REMOTE_MAX_STEP[ax] + 2 * speed * (time.monotonic() - self._read_t[ax] if moving else 0)
         swapped = abs(new - old) > pulse and not moving and any(
             place is not None and abs(new - place) <= pulse for place in (other, self._zr_pos("R" if ax == "Z" else "Z")))

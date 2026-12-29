@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import PearlStage as ps  # noqa: E402
 
 CONFIG = """[Hardware]
-port_x = SIM
-port_y = SIM
+port_x = {ports}
+port_y = {ports}
 [Motion]
 limits_x =
 limits_y =
@@ -41,7 +41,7 @@ mirror_y = true
 
 
 class Window(unittest.TestCase):
-    zr = "port = SIM"
+    zr, ports = "port = SIM", "SIM"
 
     @classmethod
     def setUpClass(cls):
@@ -52,7 +52,7 @@ class Window(unittest.TestCase):
         ps.CONFIG_PATH = os.path.join(cls.dir.name, "config.ini")
         ps.XY_POSITION_PATH = os.path.join(cls.dir.name, "xy_position.json")
         with open(ps.CONFIG_PATH, "w", encoding="utf-8") as f:
-            f.write(CONFIG.format(port=cls.port, zr=cls.zr, api_dir=os.environ.get("PEARL_API_DIR", "")))
+            f.write(CONFIG.format(port=cls.port, zr=cls.zr, ports=cls.ports, api_dir=os.environ.get("PEARL_API_DIR", "")))
         ps.messagebox.askyesno = lambda *a, **k: True          # Auto Zero asks first
         cls.app = ps.PearlStageGUI()
         cls.app.update()
@@ -140,7 +140,7 @@ class AutoZeroStrip(Window):
         text, colour = self.strip()
         self.assertIn("IS RUNNING", text)
         self.assertEqual(self.state, "running")
-        self.assertIn("X ", text)
+        self.assertRegex(text, "[XY] ")                         # both run at once: it names the one that spoke last
         self.assertEqual((colour, app.autozero_btn.cget("text")), (ps.ui.BUSY_BG, "Zeroing..."))
         app.stop_all()
         self.until(lambda: not app._auto_zeroing.is_set())
@@ -168,7 +168,7 @@ class AutoZeroStrip(Window):
 
     def test_unexpected_error_is_not_running_for_ever(self):
         app = self.app
-        with mock.patch.object(app, "_auto_zero_axis", side_effect=OSError("disk")), mock.patch.object(threading, "excepthook"):
+        with mock.patch.object(app, "_measure_axes", side_effect=OSError("disk")), mock.patch.object(threading, "excepthook"):
             app.auto_zero()
             self.until(lambda: not app._auto_zeroing.is_set())
         self.assertIn("NOT FINISHED", self.strip()[0])
@@ -261,6 +261,179 @@ class RemoteSteps(Window):
         self.app._stop_all_button()
         self.assertEqual(self.web("status")[1]["remote_axes"], [])
         self.remote(True)
+
+
+class LongMoves(Window):
+    """z/go and xy/go: one long move that goes on only while the other program is heard. The simulated controllers take their time."""
+    ports = "SIM TIMED"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.app.auto_zero()
+        cls.until(cls("setUp"), lambda: not cls.app._auto_zeroing.is_set() and all(cls.app._xy_known.values()), 120)
+
+    def setUp(self):
+        self.until(lambda: all(self.app._read_ok.values()), 10)
+        self.remote(False); self.remote(False, "Z/R")
+        self.still()
+        self.app._motion["Z"] = self.app.api.set_motion("z", 5.0, 5.0)         # the window has to know, or it does not believe the readings
+        self.app.api.move_to("z", 5.0)
+        self.until(lambda: self.app._shown("Z") == 5.0)
+        self.app._motion["Z"] = self.app.api.set_motion("z", 0.3, 0.7)         # as the person has set it
+        self.app._remote_zr_t = 0.0
+        self.still()
+        self.remote(True); self.remote(True, "Z/R")
+        self.alive = None
+
+    def tearDown(self):
+        if self.alive:
+            self.alive.set()
+
+    def go(self, what="z", **body):
+        """-> (code, answer). Heard from then on, until self.alive is set."""
+        out = self.web(f"command/{what}/go", {"alive_s": 1.0, **({"speed": 0.2} if what == "z" else {}), **body})
+        self.alive = threading.Event()
+
+        def keep(over=self.alive):
+            while not over.wait(0.2):
+                self.ask(f"command/{what}/alive", {})[0].join()
+        threading.Thread(target=keep, daemon=True).start()
+        return out
+
+    def own_speed(self):
+        self.assertEqual(self.app.api.motion("z"), {"speed": 0.3, "accel": 0.7})
+
+    def test_a_whole_way_in_one_move(self):
+        before = self.status()
+        self.assertEqual((before["z_go"], before["xy_go"]), ({"up": 1.0, "down": 0.2}, True))
+        begun = time.monotonic()
+        self.assertEqual(self.go(position=7.0, speed=1.0)[0], 200)
+        self.assertIn("Z still moving", self.step("X", 0.1)[1]["error"])
+        self.still()
+        self.assertLess(time.monotonic() - begun, 4.5)          # 2 mm; in steps of 50 um it is 40 steps, 18 s
+        self.assertEqual(self.status()["data"]["Z_position"], 7.0)
+        self.own_speed()
+        self.wait(0.4)
+        self.assertEqual(self.go(position=6.9, speed=0.2)[0], 200)
+        self.still()
+        self.own_speed()
+        self.assertEqual(self.status()["data"]["Z_position"], 6.9)
+        self.wait(0.4)
+        self.assertEqual(self.step("Z", -0.01)[0], 200)         # steps are as before
+        self.until(lambda: self.app._shown("Z") == 6.89)
+        after = self.status()
+        for same in ("stops", "run", "z_run", "remote_axes"):
+            self.assertEqual(after[same], before[same], same)
+        self.assertFalse(any("jumped" in e["text"] or "not believed" in e["text"] for e in self.app._inputs))
+
+    def test_halt_is_no_stop(self):
+        before = self.status()
+        self.go(position=3.0)
+        self.wait(0.5)
+        self.assertEqual(self.web("command/z/halt", {})[0], 200)
+        at = self.app.api.positions()["z"]["position"] / 1e4
+        self.still()
+        self.assertTrue(4.7 < at < 4.95, at)
+        self.assertAlmostEqual(self.app._shown("Z"), at, 3)
+        self.own_speed()
+        after = self.status()
+        self.assertEqual((after["stops"], after["remote_axes"]), (before["stops"], before["remote_axes"]))
+        self.wait(0.4)
+        self.assertEqual(self.step("Z", 0.01)[0], 200)
+
+    def test_halt_does_not_wait_for_a_window_that_is_held_up(self):
+        self.go(position=3.0)
+        halt, answer = self.ask("command/z/halt", {})           # the window does not run now
+        halt.join(5)
+        self.assertEqual(answer[0][0], 200)
+        one = self.app.api.positions()["z"]["position"]
+        time.sleep(0.4)
+        self.assertEqual(self.app.api.positions()["z"]["position"], one)
+
+    def test_a_halt_drops_a_go_that_waits(self):
+        go, answer = self.ask("command/z/go", {"position": 3.0, "speed": 0.2, "alive_s": 1.0})
+        time.sleep(0.3)
+        self.ask("command/z/halt", {})[0].join()
+        self.until(lambda: not go.is_alive())
+        self.assertEqual(answer[0][0], 409)
+        self.assertIn("halted before", answer[0][1]["error"])
+        self.wait(0.5)
+        self.assertEqual(self.app._shown("Z"), 5.0)
+
+    def test_a_program_that_hangs_does_not_leave_the_stamp_coming_down(self):
+        self.go(position=1.0)
+        self.wait(1.5)
+        self.alive.set()                                        # not heard any more
+        at = self.app._shown("Z")
+        self.still()
+        self.assertTrue(at - 0.5 < self.app._shown("Z") < at - 0.1, (at, self.app._shown("Z")))       # 1 s at 0.2 mm/s
+        self.own_speed()
+        self.assertTrue(any("nobody was heard" in e["text"] for e in self.app._inputs))
+        self.assertEqual(self.status()["remote_axes"], ["X", "Y", "Z", "R"])
+
+    def test_what_a_person_does_wins(self):
+        for how, off in ((self.app._stop_all_button, True), (lambda: self.app._zr_stop_button("Z"), True), (self.app._toggle_lock, True),
+                         (lambda: self.remote(False, "Z/R"), True), (lambda: self.app._zr_rel("Z", 1), False)):
+            self.setUp()
+            stops = self.app.stops
+            self.go(position=1.0)
+            self.wait(0.4)
+            how()
+            self.alive.set()
+            self.still()
+            self.wait(0.3)
+            self.assertGreater(self.app._shown("Z"), 4.7)
+            self.own_speed()
+            self.assertEqual("Z" not in self.status()["remote_axes"], off)
+            if self.app._is_locked():
+                self.app._toggle_lock()
+            self.assertGreaterEqual(self.app.stops, stops)
+
+    def test_x_and_y_over_a_long_way(self):
+        self.app._set_xy_speed(1.0)
+        speed = min(a["mmPerSec"] for a in self.app._applied.values())
+        for ax, to in (("X", 2.0), ("Y", -1.5)):
+            before = self.status()["data"][f"{ax}_position"]
+            begun = time.monotonic()
+            self.assertEqual(self.go("xy", axis=ax, position=to)[0], 200)
+            self.still()
+            self.alive.set()
+            self.assertAlmostEqual(self.status()["data"][f"{ax}_position"], to, 3)
+            self.assertLess(time.monotonic() - begun, abs(to - before) / speed + 2)
+        self.go("xy", axis="X", position=-6.0)
+        self.wait(1.0)
+        before = self.status()
+        self.assertEqual(self.web("command/xy/halt", {})[0], 200)
+        self.still()
+        after = self.status()
+        self.assertTrue(-1 < after["data"]["X_position"] < 1.6, after["data"]["X_position"])
+        self.assertEqual((after["stops"], after["remote_axes"]), (before["stops"], before["remote_axes"]))
+        self.alive.set()
+        self.go("xy", axis="X", position=-6.0)
+        self.wait(0.5)
+        self.alive.set()                                        # not heard any more
+        self.still()
+        self.assertGreater(self.status()["data"]["X_position"], -2.5)
+
+    def test_refusals(self):
+        hi = self.status()["limits"]["X"][1]
+        for what, body, why in (("z", {"position": 18.0}, "outside the travel"), ("z", {"position": 4.0, "speed": 0.5}, "down goes at"), ("z", {"position": 6.0, "speed": 1.5}, "up goes at"),
+                                ("z", {"position": 4.0, "speed": 0}, "down goes at"), ("z", {"position": "4"}, "position must be"), ("z", {"position": 4.0, "alive_s": 60}, "alive_s must"),
+                                ("z", {}, "position must be"), ("z", {"position": 5.0}, "0"), ("xy", {"axis": "X", "position": hi + 0.1}, "outside the travel"),
+                                ("xy", {"axis": "R", "position": 1.0}, "axis must be"), ("xy", {"position": 1.0}, "axis must be")):
+            code, answer = self.go(what, **body)
+            self.alive.set()
+            self.assertEqual(code, 409, body)
+            self.assertIn(why, answer["error"], body)
+        self.own_speed()
+        self.remote(False, "Z/R")
+        self.assertIn("Remote Z/R is off", self.go(position=4.0)[1]["error"])
+        self.app._can_go = False                                # an older link program
+        try:
+            self.assertEqual((self.status()["z_go"], self.status()["xy_go"]), (None, False))
+        finally:
+            self.app._can_go = True
 
 
 class StopsAndFaults(Window):
