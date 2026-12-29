@@ -9,12 +9,19 @@ JSON request per line and waits for the matching reply. Calls are thread-safe
 and may overlap; stop() is answered even while a move or Auto Zero is queued.
 """
 import collections
+import ctypes
 import itertools
 import json
 import os
 import shutil
 import subprocess
 import threading
+
+
+if os.name == "nt":
+    kernel = ctypes.WinDLL("kernel32")         # of its own: the types below are nobody else's business
+    kernel.OpenProcess.restype, kernel.OpenProcess.argtypes = ctypes.c_void_p, (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel.TerminateProcess.argtypes, kernel.CloseHandle.argtypes = (ctypes.c_void_p, ctypes.c_uint32), (ctypes.c_void_p,)
 
 
 class StageError(Exception):
@@ -43,7 +50,8 @@ class StageApi:
         self._pending = {}
         self._lock = threading.Lock()
         self._stderr = collections.deque(maxlen=20)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._helper = None                    # Windows' handle of the MCC-4 helper, see kill
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)       # a busy PC must not hold up a Stop
         self._proc = subprocess.Popen(
             [node, bridge],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -59,6 +67,9 @@ class StageApi:
             try:
                 msg = json.loads(line)
             except ValueError:
+                continue
+            if msg.get("event") == "helper":
+                self._hold_helper(msg["pid"])
                 continue
             if "event" in msg:
                 if self._on_event:
@@ -132,10 +143,10 @@ class StageApi:
         return self.call("hold", axis=axis, direction=direction, pulses=pulses)
 
     def go(self, axis: str, mm: float, alive_s: float, mm_per_sec: float = None):
-        """One move that goes on only while alive() comes at least every alive_s. mm_per_sec: Z or R, for this move only."""
+        """One move that goes on only while heard() comes at least every alive_s. mm_per_sec: Z or R, for this move only."""
         return self.call("go", axis=axis, mm=mm, aliveMs=round(alive_s * 1000), mmPerSec=mm_per_sec)
 
-    def alive(self, axes: list) -> dict:
+    def heard(self, axes: list) -> dict:
         return self.call("alive", timeout=2, axes=axes)
 
     def halt(self, axes: list):
@@ -185,4 +196,25 @@ class StageApi:
         try:
             self._proc.wait(3)
         except subprocess.TimeoutExpired:
+            pass
+        self.kill()
+
+    def _hold_helper(self, pid):
+        """Keep hold of the process itself: its number may belong to another program later."""
+        if os.name == "nt":
+            old, self._helper = self._helper, kernel.OpenProcess(1, False, pid)          # 1: may be ended
+            if old:
+                kernel.CloseHandle(old)
+
+    def kill(self):
+        """End the bridge and its MCC-4 helper, also if both hang: a helper that stays would keep the COM port. They stop no axis then."""
+        if self.alive:
             self._proc.kill()
+        if self._helper:                       # one that hangs does not notice that the bridge is gone
+            kernel.TerminateProcess(self._helper, 1)
+            kernel.CloseHandle(self._helper)
+            self._helper = None
+        try:
+            self._proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass

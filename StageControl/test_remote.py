@@ -41,7 +41,7 @@ mirror_y = true
 
 
 class Window(unittest.TestCase):
-    zr, ports = "port = SIM", "SIM"
+    zr, ports, files = "port = SIM", "SIM", {}         # files: what is there at the start
 
     @classmethod
     def setUpClass(cls):
@@ -49,13 +49,22 @@ class Window(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             cls.port = s.getsockname()[1]
+        cls.port_chosen()
         ps.CONFIG_PATH = os.path.join(cls.dir.name, "config.ini")
         ps.XY_POSITION_PATH = os.path.join(cls.dir.name, "xy_position.json")
+        ps.XY_EDGES_PATH = os.path.join(cls.dir.name, "xy_edges.json")         # else a test on Pearl would write over what Auto Zero has measured there
+        for name, data in cls.files.items():
+            with open(os.path.join(cls.dir.name, name), "w") as f:
+                json.dump(data, f)
         with open(ps.CONFIG_PATH, "w", encoding="utf-8") as f:
             f.write(CONFIG.format(port=cls.port, zr=cls.zr, ports=cls.ports, api_dir=os.environ.get("PEARL_API_DIR", "")))
         ps.messagebox.askyesno = lambda *a, **k: True          # Auto Zero asks first
         cls.app = ps.PearlStageGUI()
         cls.app.update()
+
+    @classmethod
+    def port_chosen(cls):
+        pass
 
     @classmethod
     def tearDownClass(cls):
@@ -370,6 +379,7 @@ class LongMoves(Window):
         self.assertTrue(at - 0.5 < self.app._shown("Z") < at - 0.1, (at, self.app._shown("Z")))       # 1 s at 0.2 mm/s
         self.own_speed()
         self.assertTrue(any("nobody was heard" in e["text"] for e in self.app._inputs))
+        self.assertGreater(self.status()["unheard"], 0)          # so the other program knows why
         self.assertEqual(self.status()["remote_axes"], ["X", "Y", "Z", "R"])
 
     def test_what_a_person_does_wins(self):
@@ -1065,7 +1075,7 @@ class LostLink(Window):
 
     def setUp(self):
         for fault in os.listdir(self.faults.name):
-            if fault != "counters":
+            if fault not in ("counters", "pid"):
                 os.remove(os.path.join(self.faults.name, fault))
         self.until(lambda: all(self.app._read_ok.values()) and not self.app._lost, 20)
         self.app.api.move_to("z", 12.0)
@@ -1211,6 +1221,161 @@ class LostLink(Window):
         after = self.status()
         self.assertNotIn("Z", after["remote_axes"])
         self.assertNotEqual(after["z_run"], before["z_run"])
+
+
+def freeze(pid, on=True):
+    """The whole process stands still, as when it hangs."""
+    import ctypes
+    ntdll, kernel = ctypes.WinDLL("ntdll"), ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.OpenProcess(0x0800, False, pid))
+    (ntdll.NtSuspendProcess if on else ntdll.NtResumeProcess)(handle)
+    kernel.CloseHandle(handle)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows")
+class LinkComesBack(LostLink):
+    """29 Dec 2026: three times the link program hung, and only a new start of the window brought it back."""
+    ports = "SIM"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.app.auto_zero()
+        cls.until(cls("setUp"), lambda: not cls.app._auto_zeroing.is_set() and all(cls.app._xy_known.values()), 120)
+        cls.app.api.move_by("x", 1.0)
+
+    def setUp(self):
+        with mock.patch.dict(os.environ, MCC4_FAKE="1", FAKE_MCC4=self.faults.name):
+            super().setUp()
+        env = mock.patch.dict(os.environ, MCC4_FAKE="1", FAKE_MCC4=self.faults.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.app._api_next = 0.0
+        self.remote(True)
+
+    def comes_back(self, seconds=60):
+        """-> the status after it"""
+        old = self.app.api
+        self.until(lambda: self.app.api is not old, seconds)
+        self.until(lambda: self.status()["ok"], 30)
+        self.assertIsNotNone(old._proc.poll())
+        self.wait(0.5)
+        return self.status()
+
+    def as_before(self, before, after):
+        for same in ("z_run", "stops", "remote_axes", "run", "unknown"):
+            self.assertEqual(after[same], before[same], same)
+        for ax in "XYZR":
+            self.assertAlmostEqual(after["data"][f"{ax}_position"], before["data"][f"{ax}_position"], 4)
+        answer = self.step("X", 0.1)
+        self.assertEqual(answer[0], 200, (answer, [e["text"] for e in self.app._inputs][-12:]))
+        self.still()
+        self.assertEqual(self.step("Z", -0.01)[0], 200)
+        self.until(lambda: self.app._shown("Z") == 11.99)
+
+    def test_ended(self):
+        before = self.status()
+        self.app.api._proc.kill()
+        after = self.comes_back()
+        self.as_before(before, after)
+        self.assertEqual(before["remote_axes"], ["X", "Y", "Z", "R"])
+        self.assertEqual({a["level"] for a in self.app._applied.values()}, {next(iter(self.app._applied.values()))["level"]})
+        self.assertTrue(any("has ended: it is ended and started again" in e["text"] for e in self.app._inputs), [e["text"] for e in self.app._inputs][-12:])
+
+    def test_hangs(self):
+        """The link program and the helper behind it both stand still: neither notices that anything has ended."""
+        before, api = self.status(), self.app.api
+        self.assertTrue(api._helper)
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetProcessId.argtypes = (ctypes.c_void_p,)
+        helper = ctypes.c_void_p(kernel.OpenProcess(0x0400 | 0x1, False, self.helper_pid()))
+        freeze(self.helper_pid())
+        freeze(api._proc.pid)
+        begun = time.monotonic()
+        after = self.comes_back()
+        self.assertLess(time.monotonic() - begun, 30)
+        code = ctypes.c_uint32()
+        kernel.GetExitCodeProcess(helper, ctypes.byref(code))
+        kernel.CloseHandle(helper)
+        self.assertNotEqual(code.value, 259)                    # the old helper is gone too: it would keep the port
+        self.as_before(before, after)
+
+    def helper_pid(self):
+        with open(os.path.join(self.faults.name, "pid")) as f:
+            return int(f.read())
+
+    def test_one_axis_stays_away(self):
+        real = ps.StageApi.positions
+        away = self.app.api
+        self.fault("positions", lambda _: {**real(away), "r": {"error": "The controller: no answer in 2200 ms"}, "z": {"error": "The controller: no answer in 2200 ms"}})
+        with mock.patch.object(ps, "API_STUCK_S", 2.0):
+            self.until(lambda: self.app._shown("Z") is None)
+            self.assertIsNotNone(self.app._shown("X"))          # the others are still shown
+            before = self.status()
+            after = self.comes_back()
+        self.assertEqual((after["z_run"], after["remote_axes"]), (before["z_run"], before["remote_axes"]))
+        self.assertEqual(self.app._shown("Z"), 12.0)
+        self.assertTrue(any("has not read Z and R for" in e["text"] for e in self.app._inputs))
+
+    def test_somebody_moved_z_meanwhile(self):
+        def moved(real):
+            with open(os.path.join(self.faults.name, "counters"), "w") as f:
+                json.dump([-29.9, 11.5, 0.0, 0.0], f)
+            real()
+        self.fault("kill", moved)
+        before = self.status()
+        self.app.api._proc.kill()
+        after = self.comes_back()
+        self.assertEqual(after["remote_axes"], ["X", "Y"])       # Remote Z/R is off
+        self.assertNotEqual(after["z_run"], before["z_run"])
+
+    # of LostLink, not again
+    test_a_dll_that_hangs_comes_back_by_itself = test_remote_stays_on_when_all_is_as_before = test_a_step_that_never_left_is_not_under_way = None
+    test_a_wrong_answer_and_then_a_hang = test_off_when_it_reads_something_else = test_off_when_the_counters_start_again = None
+    test_off_when_somebody_pressed_stop_or_lock = test_off_when_locked = test_off_when_it_was_away_too_long = test_off_when_a_step_was_under_way = None
+
+
+class OneWindow(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "lock")
+
+    def test_a_second_window_is_refused(self):
+        first = ps.only_window(self.path)
+        begun = time.monotonic()
+        self.assertIn("open already", ps.only_window(self.path))
+        self.assertLess(time.monotonic() - begun, 1)
+        first.close()
+        ps.only_window(self.path).close()                       # also if the last one has crashed and said nothing
+
+    def test_one_that_is_closing_is_waited_for(self):
+        first = ps.only_window(self.path)
+        ps.window_says(first, "closing")
+        self.assertIn("still closing", ps.only_window(self.path, 0.5))
+        threading.Timer(0.6, first.close).start()
+        ps.only_window(self.path, 10).close()
+
+
+class PortTaken(Window):
+    @classmethod
+    def setUpClass(cls):
+        with mock.patch.object(ps, "PORT_RETRY_S", 0.3):
+            super().setUpClass()
+
+    @classmethod
+    def port_chosen(cls):                      # an old stage window still has it
+        cls.other = socket.socket()
+        cls.other.bind(("0.0.0.0", cls.port))
+        cls.other.listen()
+
+    def test_it_is_tried_again(self):
+        self.until(lambda: any("is taken by another program" in e["text"] for e in self.app._inputs), 10)
+        self.other.close()
+        self.until(lambda: any("is free now" in e["text"] for e in self.app._inputs), 10)
+        self.assertEqual(self.web("status")[0], 200)
 
 
 if __name__ == "__main__":

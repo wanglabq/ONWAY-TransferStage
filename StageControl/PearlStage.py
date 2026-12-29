@@ -34,7 +34,7 @@ The window follows the Transfer Star control panel (ui_theme.py).
 
 See INSTALL.md in the repository root.
 """
-import os, math, time, json, csv, queue, threading, configparser
+import os, sys, math, time, json, csv, queue, tempfile, threading, configparser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
@@ -117,6 +117,10 @@ JUMP_READS = 3                # Z or R somewhere else all at once: only this man
 MQTT_GAP_S, MQTT_REPEAT_S = 0.2, 5.0   # at most this often while something changes; again this often when nothing does
 ZR_LOST_S = 2.0               # Z/R not readable for longer: its controller may have restarted
 ZR_SAME_READS = 5             # back again: this many reads in a row must give the Z and R from before the loss
+API_MUTE = 3                  # so often in a row no answer at all from the link program, 3 s each: it is ended and started again
+API_STUCK_S = 40.0            # and if an axis cannot be read for so long. Twice as long each time, up to 16 times: the controller may be off
+PORT_RETRY_S = 2.0
+WINDOW_LOCK = os.path.join(tempfile.gettempdir(), "pearl_stage_window.lock")       # held by the one stage window of this PC
 ZR_AWAY_MAX_S = 300           # away for longer: somebody may have worked on it, Remote Z/R goes off
 
 # ---------------------------------------------------------------------------
@@ -126,6 +130,36 @@ ZR_PULSES_PER_UNIT = 10000   # API pulses per mm (Z) or degree (R): 0.1 um
 ZR_AXES = ("Z", "R")
 ZR_UNIT = {"Z": "mm", "R": "\u00b0"}
 DEFAULT_API_DIR = os.path.join(os.path.dirname(REPO_DIR), "onway-3-axis-long-range")
+
+
+def only_window(path: str, wait_s: float = 25.0):
+    """The lock file, to be kept open, if this is the only stage window; else why not. A window that is closing is waited for."""
+    try:
+        import msvcrt
+    except ImportError:                        # not Windows: no check
+        return open(path, "a+")
+    f, end = open(path, "a+"), time.monotonic() + wait_s
+    while True:
+        try:
+            os.lseek(f.fileno(), 10**6, os.SEEK_SET)             # far behind the text: Windows lets nobody read near a locked byte
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            window_says(f, "open")
+            return f
+        except OSError:
+            with open(path) as other:
+                closing = other.read(7) == "closing"
+        if not closing or time.monotonic() > end:
+            f.close()
+            return ("The last stage window is still closing. Wait until it is gone, then start again." if closing else
+                    "The stage window is open already. Use that one: it may lie behind other windows, look at the task bar.")
+        time.sleep(0.3)
+
+
+def window_says(f, text: str) -> None:
+    f.seek(0)
+    f.truncate()
+    f.write(text)
+    f.flush()
 
 
 def _parse_pair(text, cast=int):
@@ -463,8 +497,10 @@ class MovesNotedApi(StageApi):
 
 
 class PearlStageGUI(tk.Tk):
-    def __init__(self):
+    def __init__(self, place=None):
+        """place: from only_window"""
         super().__init__()
+        self._place = place
         self.cfg = load_config(CONFIG_PATH)
         self._resend_speed = set()
         self._speed_bad = set()                # axes that did not take their speed
@@ -507,7 +543,7 @@ class PearlStageGUI(tk.Tk):
         self._stop_gen = 0                       # Stops and releases; a remote step asked for before one is refused
         self._step_lock = threading.Lock()       # held while a remote step is sent. The window never waits for it
         self._halts = {"z": 0, "xy": 0}          # a go asked for before a halt is refused
-        self._can_go, self._go_speed = False, 0.0
+        self._can_go, self._go_speed, self._unheard = False, 0.0, 0
         self._inputs, self._input_n = deque(maxlen=1000), 0
         self._input_lock = threading.Lock()
         self._pos_pulse = {"X": 0, "Y": 0, "Z": 0, "R": 0}
@@ -571,6 +607,8 @@ class PearlStageGUI(tk.Tk):
 
         # ---- Stage API: one bridge process owns every controller ----
         self.api = self._open_api()
+        self._wanted = [ax for ax, on in self.conn.items() if on]     # these were there at the start: they have to come back
+        self._away, self._api_tries, self._api_next = None, 0, 0.0    # see _watch_api
         if self.levels and self.api:
             self._init_speed_range()
         for ax in ("X", "Y"):
@@ -598,12 +636,45 @@ class PearlStageGUI(tk.Tk):
     # ------------------------------------------------------------------
     # API
     # ------------------------------------------------------------------
-    def _open_api(self):
-        """Start the API bridge and open every enabled axis. Never raises."""
+    def _watch_api(self, good, mute):
+        """After every read, by the thread that reads: a link program that is gone or hangs is ended and started again. good: the axes
+        that could be read; mute: so often in a row there was no answer at all. On 29 Dec 2026 it stayed away for 168 and 47 s."""
+        if all(ax in good for ax in self._wanted):
+            self._away, self._api_tries = None, 0
+            return
+        now, tries = time.monotonic(), min(self._api_tries, 4)
+        self._away = self._away or now
+        why = ("has ended" if not self.api.alive else "does not answer" if mute >= API_MUTE else
+               f"has not read {' and '.join(ax for ax in self._wanted if ax not in good)} for {now - self._away:.0f} s" if now - self._away > API_STUCK_S * 2 ** tries else "")
+        if not why or now < self._api_next or self._closing.is_set():
+            return
+        self._api_tries += 1
+        self.log(f"[API] the link program {why}: it is ended and started again")
+        old = self.api
+        old.kill()
+        api = self._open_api(old)
+        self._away, self._api_next = time.monotonic(), time.monotonic() + 5 * 2 ** tries
+        if api is None:
+            return
+        self.api = api
+        try:
+            api.stop()                         # nobody has watched them meanwhile
+            for ax in ZR_AXES:                 # a z/go may have left its own speed there
+                own = self._motion.get(ax) or {}
+                if self.conn[ax] and own.get("speed") and own.get("accel"):
+                    api.set_motion(ax.lower(), own["speed"], own["accel"])
+        except StageError as e:
+            self._report("After the new start of the link program", e)
+        self._resend_speed.update(ax for ax in ("X", "Y") if self.conn[ax])
+
+    def _open_api(self, old=None):
+        """Start the API bridge and open every enabled axis. Never raises. old: the bridge that this one follows, in the same window."""
         try:
             node = find_node(self.cfg["node"])
             bridge = os.path.join(self.cfg["api_dir"], "bin", "stage-bridge.js")
             api = MovesNotedApi(node, bridge, on_event=self._on_api_event)
+            if old:
+                api.told.update(old.told)
             spec = {}
             for ax in ("X", "Y"):
                 if not self.active[ax]:
@@ -619,11 +690,14 @@ class PearlStageGUI(tk.Tk):
                 spec[k]["resume"] = ({f: saved.get(f) for f in ("raw", "pos", "level")}
                                      if saved and saved.get("port") == port else None)
                 spec[k]["resumeTolerance"] = XY_RESUME_TOLERANCE
+                spec[k]["mayHaveMoved"] = bool(old)          # it may have been on its way; its own counter went on
                 last = self._xy_last.get(ax)
                 spec[k]["allowUnconfirmed"] = True
                 spec[k]["lastPosition"] = last["pos"] if last and last["port"] == port else None
                 if port.upper() in ("SIM", "SIM TIMED"):      # timed: a move takes as long as on the stage
                     spec[k]["simulate"] = {"timed": 1} if "TIMED" in port.upper() else {"busyPolls": 3}
+                    if old and saved:          # a real controller keeps its counter
+                        spec[k]["simulate"].update(position=saved["raw"], level=saved["level"], minusEnd=-10**7, plusEnd=10**7)
                 else:
                     spec[k]["port"] = port
             mcc4 = None
@@ -643,6 +717,9 @@ class PearlStageGUI(tk.Tk):
             opened = api.open(spec, max_level=48 if self.levels else MOVE_SPEED, mcc4=mcc4)
         except Exception as e:
             self._set_status(f"Stage API not available: {e}")
+            self.log(f"[API] not available: {e}")
+            if "api" in locals():
+                api.kill()
             return None
         problems = []
         self._can_go = bool(opened.get("go"))
@@ -682,6 +759,7 @@ class PearlStageGUI(tk.Tk):
         elif ev == "stalled":
             self.log(f"[API] the link program stood still for {msg['ms'] / 1000:.1f} s: this PC is too busy")
         elif ev == "goHalted":
+            self._unheard += str(msg.get("reason")).startswith("nobody")
             self._set_status(f"{axis} was halted: {msg.get('reason')}.")
             self.log(f"[REMOTE] {axis} was halted on its way: {msg.get('reason')}")
         elif ev == "reconnected":
@@ -798,6 +876,8 @@ class PearlStageGUI(tk.Tk):
 
     def _on_close(self):
         self._closing.set()
+        if self._place:
+            window_says(self._place, "closing")
         if keyboard is not None:
             try:
                 keyboard.unhook_all()
@@ -1582,7 +1662,7 @@ class PearlStageGUI(tk.Tk):
                     timestamp=time.time(), read_at=read_at, auto_zero=self._zero_state(), run=self._run, z_run=self._z_run, stops=self.stops,
                     remote_control_enabled=bool(self._remote_axes()), remote_axes=self._remote_axes(),
                     max_step=REMOTE_MAX_STEP, max_down=REMOTE_MAX_DOWN_MM,
-                    z_go=Z_GO_FASTEST if self._can_go and self.conn["Z"] else None, xy_go=self._can_go,
+                    z_go=Z_GO_FASTEST if self._can_go and self.conn["Z"] else None, xy_go=self._can_go, unheard=self._unheard,
                     xy_speed=dict(set=None if self._speed_bad else self.speed_mm, range=self.speed_range) if self.speed_range else None,
                     data=data, limits=limits, unknown=[ax for ax in ("X", "Y") if self.conn[ax] and not self._xy_known[ax]])
 
@@ -1697,7 +1777,7 @@ class PearlStageGUI(tk.Tk):
         if not self.api or not self._can_go or not axes:
             return "nothing can be on its way"
         try:
-            self.api.alive(axes) if what == "alive" else self.api.halt(axes)
+            self.api.heard(axes) if what == "alive" else self.api.halt(axes)
             return ""
         except StageError as e:
             return str(e)
@@ -2305,10 +2385,19 @@ class PearlStageGUI(tk.Tk):
             def handle_error(self, *args):   # the reader left
                 pass
 
-        try:
-            Server(("0.0.0.0", self.cfg["api_port"]), Handler).serve_forever()
-        except OSError as e:
-            self.log(f"[API] status API not started: {e}")
+        server = told = None
+        while server is None and not self._closing.is_set():
+            try:
+                server = Server(("0.0.0.0", self.cfg["api_port"]), Handler)
+            except OSError as e:
+                if not told:
+                    told = f"port {self.cfg['api_port']} is taken by another program ({e})"
+                    self.log(f"[API] {told}: other programs cannot reach this window. Trying again until it is free")
+                self._closing.wait(PORT_RETRY_S)
+        if server:
+            if told:
+                self.log(f"[API] port {self.cfg['api_port']} is free now: other programs can reach this window")
+            server.serve_forever()
 
     def _drain_keys(self):
         try:
@@ -2447,11 +2536,11 @@ class PearlStageGUI(tk.Tk):
 
     def _poll_positions(self):
         zr_error = mistake = ""                        # why Z or R could not be read; X and Y tell it by an event
-        failures, old_api = 0, False
+        failures, mute, old_api = 0, 0, False
         while not self._closing.is_set():
             while self._resend_speed:
                 self._apply_speed(self._resend_speed.pop())
-            if self.api and any(self.conn.values()):
+            if self.api and (any(self.conn.values()) or self._wanted):
                 t, gen, good = time.monotonic(), self._stop_gen, {}
                 try:
                     answer = self.api.positions()
@@ -2480,7 +2569,7 @@ class PearlStageGUI(tk.Tk):
                             self._xy_at_end[ax] = at_end
                         elif not st.get("busy"):
                             self._zr_gui_move[ax] = False
-                    failures = 0
+                    failures = mute = 0
                     self._contact = True
                 except Exception as e:                 # whatever it is, this thread must go on: else the last position stands for ever
                     good = {}
@@ -2490,9 +2579,14 @@ class PearlStageGUI(tk.Tk):
                     self._watch_link(t, gen, good)
                     self._publish_read(t, good)
                     failures += 1
+                    mute = mute + 1 if str(e).startswith("No reply") else 0
                     if failures == 20:
                         self._contact = False
-                        self._set_status("Lost contact with the stage API. Restart the program.")
+                        self._set_status("Lost contact with the controllers. Trying again.")
+                try:
+                    self._watch_api(good, mute)
+                except Exception as e:                 # this thread must go on
+                    self.log(f"[ERR] Starting the link program again: {e!r}")
             self._closing.wait(POLL_INTERVAL_S)
 
     def _publish_state(self, x_mm, y_mm):
@@ -2570,4 +2664,9 @@ class PearlStageGUI(tk.Tk):
 
 
 if __name__ == "__main__":
-    PearlStageGUI().mainloop()
+    place = only_window(WINDOW_LOCK)
+    if isinstance(place, str):
+        tk.Tk().withdraw()
+        messagebox.showinfo("Transfer Pearl stage", place)
+        sys.exit()
+    PearlStageGUI(place).mainloop()

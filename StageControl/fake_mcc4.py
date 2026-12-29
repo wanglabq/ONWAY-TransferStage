@@ -29,6 +29,8 @@ spec.loader.exec_module(helper)
 class Controller(helper._FakeSp):
     def __init__(self):
         super().__init__()
+        with open(os.path.join(FOLDER, "pid"), "w") as f:        # for a test that lets this process hang
+            f.write(str(os.getpid()))
         try:
             with open(os.path.join(FOLDER, "counters")) as f:
                 self.pos = json.load(f)
