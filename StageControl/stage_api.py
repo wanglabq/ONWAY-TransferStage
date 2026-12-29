@@ -146,8 +146,9 @@ class StageApi:
         return self.call("speedRange", axis=axis)
 
     def auto_zero(self, axis: str, minus_end_pulses=None, margin: int = 50_000, level: int = 24,
-                  timeout: float = 900):
-        args = {"axis": axis, "margin": margin, "level": level}
+                  levels: list = None, timeout: float = 900):
+        """levels: go from end to end and back at each of them -> also {forth, back: {level: counts}, extra}; no limits are set then."""
+        args = {"axis": axis, "margin": margin, **({"levels": levels} if levels else {"level": level})}
         if minus_end_pulses is not None:
             args["minusEndPulses"] = minus_end_pulses
         return self.call("autoZero", timeout=timeout, **args)
@@ -160,8 +161,9 @@ class StageApi:
     def set_motion(self, axis: str, speed: float = None, accel: float = None) -> dict:
         return self.call("setMotion", axis=axis, speed=speed, accel=accel)
 
-    def configure(self, axis: str, limits):
-        return self.call("configure", axis=axis, limits=list(limits) if limits else None)
+    def configure(self, axis: str, limits, levels: dict = None):
+        """levels: {level: {scale, speed, back}} takes the place of the calibration given to open()."""
+        return self.call("configure", axis=axis, limits=list(limits) if limits else None, **({"levels": levels} if levels else {}))
 
     def close(self):
         try:
