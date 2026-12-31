@@ -9,6 +9,8 @@
 
 All motion goes through the Wang Lab Universal Control API (`wanglabq/onway-3-axis-long-range`, branch `fix/mcc4-hang`). The GUI starts the API's bridge, a Node.js process. The bridge drives X/Y over serial and Z/R through the vendor's `MCC4DLL.dll`, which runs in 32-bit Python.
 
+The window itself holds no motor code: `StageControl/stage_api.py` takes it from `wanglabq/universal-control` (`station-control/station_control/motors/pearl.py`, private too). Clone that next to this repository, or write its folder into `StageControl/universal_control.txt`, one line. Without it the window does not open and says why.
+
 ```
 PearlStage.py (64-bit Python) ──JSON lines──> node bin/stage-bridge.js ──serial──> SRC-101A X, Y
                                                         └──> py -3.13-32 bin/mcc4-helper.py ──MCC4DLL──> MCC-4 Z, R

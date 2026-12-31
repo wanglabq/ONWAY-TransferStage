@@ -9,3 +9,6 @@ Recorder/rclone.exe
 __pycache__/
 *.pyc
 .DS_Store
+
+# Where universal-control is on this PC
+StageControl/universal_control.txt
