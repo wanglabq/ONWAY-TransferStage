@@ -6,7 +6,7 @@ import importlib, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO, HOME = os.path.dirname(HERE), os.path.expanduser("~")
-NEEDS = 1                                      # station_control.API: another number there means that this window has to be changed
+NEEDS = 2                                      # station_control.API: another number there means that this window has to be changed
 PLACES = [os.path.join(os.path.dirname(REPO), "universal-control"), os.path.join(HOME, "universal-control"), os.path.join(HOME, "Documents", "GitHub", "universal-control"), r"C:\GitHub\universal-control"]
 
 

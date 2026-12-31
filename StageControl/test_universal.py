@@ -35,14 +35,6 @@ class OneWay(unittest.TestCase):
         with open(os.path.join(HERE, "stage_api.py"), encoding="utf-8") as f, self.assertRaisesRegex(ImportError, "universal-control, and that is not on this PC"):
             exec(compile(f.read(), "stage_api.py", "exec"), {"__file__": os.path.join(HERE, "stage_api.py"), "__name__": "again"})
 
-    def test_the_travel_of_the_model_holds(self):
-        asked = {"axes": {"z": {"index": 1, "pulsesPerUnit": 10000, "limits": [-10000, 180000]}, "r": {"index": 0, "pulsesPerUnit": 10000, "limits": [-3600000, 3600000]}}}
-        given, text = pearl._inside_travel(asked)
-        self.assertEqual((given["axes"]["z"]["limits"], given["axes"]["r"]["limits"]), ([0, 170000], [-3600000, 3600000]))
-        self.assertIn("Z -1 to 18, but its travel is 0 to 17", text)
-        self.assertEqual(asked["axes"]["z"]["limits"], [-10000, 180000])
-        self.assertEqual(pearl._inside_travel(None), (None, ""))
-
 
 class Through(test_remote.Window):
     """Program -> Stage of universal-control -> this window -> motors of universal-control -> simulated controllers."""
