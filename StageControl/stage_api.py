@@ -6,7 +6,7 @@ import importlib, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO, HOME = os.path.dirname(HERE), os.path.expanduser("~")
-NEEDS = 2                                      # station_control.API: another number there means that this window has to be changed
+NEEDS = 1                                      # station_control.motors.API: another number there means that this window has to be changed
 PLACES = [os.path.join(os.path.dirname(REPO), "universal-control"), os.path.join(HOME, "universal-control"), os.path.join(HOME, "Documents", "GitHub", "universal-control"), r"C:\GitHub\universal-control"]
 
 
@@ -27,9 +27,9 @@ def folder():
 
 def motors():
     sys.path.insert(0, folder())
-    import station_control
-    if station_control.API != NEEDS:
-        raise ImportError(f"{station_control.__file__} has version {station_control.API} of its commands, this window needs {NEEDS}. Update both together.")
+    from station_control import motors as there
+    if there.API != NEEDS:
+        raise ImportError(f"{there.__file__} has version {there.API}, this window needs {NEEDS}. Update both together.")
     return importlib.import_module("station_control.motors.pearl")
 
 
