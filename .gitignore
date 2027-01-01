@@ -12,3 +12,4 @@ __pycache__/
 
 # Where universal-control is on this PC
 StageControl/universal_control.txt
+TempControl/universal_control.txt

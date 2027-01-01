@@ -7,7 +7,6 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 from flask import Flask, request
 from flask_restful import Api, Resource
-from pymodbus.client import ModbusSerialClient as ModbusClient
 import matplotlib
 matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
@@ -16,7 +15,8 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import MaxNLocator
 import json
 import configparser
-from serial import SerialException
+import heater_api                                   # universal-control: it holds the controller, see heater_api.py
+from heater_api import read_register, write_register
 # ──────────────────────────────────────────────────────────────
 #  Global configuration -- everything now comes from INI
 # ──────────────────────────────────────────────────────────────
@@ -78,8 +78,6 @@ SERIAL_OPTS = {
 }
 
 # ---- other originals that remain constants ----
-PARAM_REG_ADDRESSES = {18506, 18507, 18508, 18509, 18523, 18501, 2036}
-
 # Flask & Modbus client globals
 app = Flask(__name__)
 api = Api(app)
@@ -100,25 +98,6 @@ last_param_values = {k: None for k in ("P", "I", "D", "Cycle", "Correction", "Fi
 def check_token():
     tok = request.headers.get("Authorization")
     return tok == SECRET_TOKEN if tok else True
-
-# --- Modbus read/write with retry & scaling ---
-def read_register(cli, address, device_id=10, retries=5):
-    try:
-        for _ in range(retries):
-            rsp = cli.read_holding_registers(address, count=1, device_id=device_id)
-            if not rsp.isError():
-                val = rsp.registers[0] / 10
-                return val * 10 if address in [2036, 18523, 2092, 18506, 18507, 18508, 18509, 18501] else val
-            time.sleep(0.1)
-    except SerialException as e:
-        print("[Modbus] serial error:", e)
-    return None
-
-def write_register(client, address, value, device_id=10):
-    # these registers need the /10 before writing
-    if address in [18506, 18507, 18508, 18509, 18523, 18501, 2036]:
-        value = value / 10
-    client.write_register(address, int(value * 10), device_id=device_id)
 
 # --- Timestamp & CSV logging ---
 def _timestamp_parts():
@@ -885,7 +864,7 @@ class TemperatureControlApp:
 
     def _connect_modbus(self, port_name):
         """Open serial link using parameters from INI; return True on success."""
-        new_client = ModbusClient(
+        new_client = heater_api.connect(
             port     = port_name,
             baudrate = SERIAL_OPTS["baudrate"],
             parity   = SERIAL_OPTS["parity"],
@@ -893,7 +872,7 @@ class TemperatureControlApp:
             bytesize = SERIAL_OPTS["bytesize"],
             timeout  = 3,
         )
-        if new_client.connect():
+        if new_client:
             global client, stop_threads
             client = new_client
             stop_threads = False
