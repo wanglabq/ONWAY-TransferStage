@@ -38,7 +38,7 @@ It only reads from the programs that are already open, so they stay in use as no
 | --- | --- | --- |
 | Pearl Camera window (`universal-control`, started with `--share`) | local picture feed, port 8766 | one JPEG per interval |
 | `StageControl/PearlStage.py` | `/api/inputs` on its status port, this PC only | steps, holds and releases, typed and double-clicked positions, speeds, Auto Zero, Stop, lock, mirror, keyboard Z, and the stage's own log lines |
-| `TempControl_MQTT_LongHistory.py` (unchanged) | `GET /api/data` twice a second, and its settings file | setpoint changes, controller parameters, Configuration changes |
+| `TempControl_MQTT_LongHistory.py` | `GET /api/data` twice a second, and its settings file | setpoint changes, controller parameters, Configuration changes |
 
 If a program is closed, the others are still recorded, and it is picked up when it opens. The temperature program does not report its inputs, so they are found as changes: Enter without a new value is not recorded, several `+` presses within half a second appear as one change, a setpoint sent from Home Assistant looks the same as one typed in the window, and a setpoint changed on the controller's own panel is not seen.
 
